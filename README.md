@@ -5,43 +5,56 @@ ByteFlow runs on your laptop — your phone is just the remote.
 
 ---
 
-## Quick Start (Windows)
+## Start here (Python 3.10+)
 
-**Option A — PowerShell (recommended):**
-```powershell
-.\START.ps1
-```
+If you are using a local model, install [Ollama](https://ollama.com/download),
+then clone/open this repository and run:
 
-**Option B — Batch file:**
-```bat
-START.bat
-```
-
-**Option C — Manual (2 terminals):**
 ```bash
-# Terminal 1
-python -m byteflow.api_server --model llama3
+python -m pip install -e ".[ollama,server]"
+ollama pull llama3
+byteflow doctor --ui
+byteflow start
+```
 
-# Terminal 2
+If Ollama is not running, start it with `ollama serve` in a separate terminal.
+Open the local URL that ByteFlow prints. No model download happens automatically.
+`byteflow doctor` checks the local client, server and exact requested model
+using the [local model-list endpoint](https://docs.ollama.com/api/tags), without
+sending an inference prompt. For a lighter model already installed, use
+`byteflow doctor --model q1` and `byteflow start --model q1`.
+
+**Want only the terminal?** Install `.[ollama]` instead, then run:
+
+```bash
+byteflow chat "Explain recursion"
+byteflow run "add 10 and 20"
+byteflow memory --n 5
+```
+
+**Want to use your phone?** Run `byteflow start --lan` instead on trusted private
+Wi-Fi. Scan the QR code and use the generated login shown on the laptop.
+The default `byteflow start` is laptop-only. Press Ctrl+C to stop the web
+interface and the core it started.
+
+Useful commands: `byteflow --help`, `byteflow --version`,
+`byteflow doctor --json`, `byteflow start --help`.
+
+Code mode can execute generated code on local Ollama; use
+`byteflow code "your request" --no-execute` to review code without running it.
+The subprocess runner is not a full security sandbox. Avoid unknown
+extensions or untrusted prompts when automation/desktop tools are enabled.
+
+Advanced Windows launch scripts and manual two-terminal startup remain
+available for existing users. Prefer the commands above for normal setup:
+
+```bash
+python -m byteflow.api_server --model llama3
 python -m byteflow_frontend
 ```
 
-Then scan the QR code or open the URL shown on your phone.
-
----
-
-## Requirements
-
-- Python 3.10+
-- Ollama — ollama.com — with at least one model
-
-```bash
-ollama pull llama3
-```
-
-```bash
-pip install fastapi "uvicorn[standard]" httpx pydantic qrcode psutil pyperclip
-```
+Do not install the large experimental `requirements.txt` stack for the basic
+CLI or web interface; the extras in `pyproject.toml` keep these modes smaller.
 
 ---
 
@@ -76,7 +89,7 @@ python -m byteflow.api_server --model mistral
 | model not found | ollama pull llama3 |
 | Phone can't connect | Same WiFi? Use IP shown in terminal |
 | Connection refused | Run ollama serve first |
-| Core offline | python -m byteflow.api_server |
+| Core offline | byteflow doctor --ui, then byteflow start |
 
 ## Optional NVIDIA API (local-first remains default)
 
@@ -92,8 +105,10 @@ In PowerShell, set your existing key without storing it in this repository:
 $env:NVIDIA_API_KEY = Read-Host "Existing NVIDIA API key" -MaskInput
 $env:NVIDIA_MODEL = Read-Host "NVIDIA chat model ID"
 byteflow chat "Explain Python decorators" --provider nvidia
-# or start the phone UI and its local core:
-python -m byteflow_frontend --with-core --provider nvidia
+# Check configuration (does not contact NVIDIA), then start the laptop UI:
+byteflow doctor --provider nvidia --ui
+byteflow start --provider nvidia
+# Add --lan only for a phone on trusted private Wi-Fi.
 ```
 
 On Linux/macOS, use a hidden prompt, e.g. `read -rs NVIDIA_API_KEY; export NVIDIA_API_KEY`
