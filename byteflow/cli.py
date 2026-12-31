@@ -1,7 +1,8 @@
 import os
 import click
 from .agent import Agent, DEFAULT_PERSONALITY
-from .providers.ollama_provider import OllamaProvider
+from . import __version__
+from .providers.ollama_provider import OllamaProvider, OllamaProviderError
 from .providers.factory import create_provider
 from .providers.nvidia_provider import NVIDIAProviderError
 from .builtin_tools import register_builtin_tools
@@ -39,13 +40,20 @@ def _load_extensions(agent, skip_default=False, extra_paths=None):
     return reports
 
 
-@click.group()
+@click.group(no_args_is_help=True)
+@click.version_option(version=__version__, prog_name="ByteFlow")
 def cli():
     """
     ByteFlow - a local-first AI agent framework powered by Ollama, with optional NVIDIA API access.
 
     \b
-    Common commands:
+    Start here:
+      byteflow doctor                         check local setup without inference
+      byteflow start                          launch laptop chat UI and core
+      byteflow start --lan                    phone UI on trusted local Wi-Fi
+      byteflow chat "hello"                    plain conversation
+
+    Advanced commands:
       byteflow run "add 10 and 20"              tools + chat fallback
       byteflow code "write a prime checker"     generate & run Python
       byteflow chat "explain recursion"         plain conversation
@@ -77,6 +85,55 @@ def _remote_settings(provider, memory_path, no_learn=False):
         # The cloud mode operates on a fresh ephemeral conversation instead.
         return False, True
     return memory_path, no_learn
+
+
+def _show_setup(report):
+    for c in report["checks"]:
+        click.echo(f"[{'OK' if c['ok'] else 'FIX'}] {c['name']}: {c['detail']}")
+    click.echo("Ready." if report["ok"] else "Setup needs attention.")
+
+
+@cli.command()
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None)
+@click.option("--ui", is_flag=True, help="Also check phone/web interface dependencies.")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+def doctor(provider, model, ui, as_json):
+    """Check configuration without downloading models or sending prompts."""
+    from .diagnostics import check_setup
+    report = check_setup(provider, model, ui)
+    if as_json:
+        import json
+        click.echo(json.dumps(report))
+    else:
+        _show_setup(report)
+    if not report["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command()
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None)
+@click.option("--lan", is_flag=True, help="Allow phone access on trusted private Wi-Fi (password required).")
+@click.option("--port", type=click.IntRange(1, 65535), default=7860, show_default=True)
+@click.option("--core-port", type=click.IntRange(1, 65535), default=7861, show_default=True)
+@click.option("--open", "open_browser", is_flag=True, help="Open your laptop browser.")
+def start(provider, model, lan, port, core_port, open_browser):
+    """Launch the core and web UI together; Ctrl+C stops both."""
+    from .diagnostics import check_setup
+    if port == core_port:
+        raise click.ClickException("The frontend and core need different ports.")
+    report = check_setup(provider, model, ui=True)
+    if not report["ok"]:
+        _show_setup(report)
+        raise click.ClickException("Fix these setup checks, then run byteflow start again.")
+    from byteflow_frontend.server import start_server
+    try:
+        start_server(host="0.0.0.0" if lan else "127.0.0.1", port=port,
+                     core_url=f"http://127.0.0.1:{core_port}", open_browser=open_browser,
+                     with_core=True, model=model, provider=provider)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
 
 
 @cli.command()
@@ -112,7 +169,7 @@ def code(request, model, provider, memory_path, execute, timeout, no_learn):
 
     try:
         result = agent.code(request, execute=(provider == "ollama" if execute is None else execute), timeout=timeout)
-    except NVIDIAProviderError as exc:
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
         raise click.ClickException(str(exc)) from None
 
     click.echo("=== CODE ===")
@@ -178,7 +235,7 @@ def run(prompt, model, provider, memory_path, no_builtin_tools, enable_desktop_t
 
     try:
         result = agent.run(prompt) if provider == "ollama" else agent.chat(prompt)
-    except NVIDIAProviderError as exc:
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
         raise click.ClickException(str(exc)) from None
 
     if isinstance(result, dict) and "code" in result:
@@ -229,7 +286,7 @@ def chat(message, model, provider, memory_path, no_personality, no_learn):
 
     try:
         response = agent.chat(message)
-    except NVIDIAProviderError as exc:
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
         raise click.ClickException(str(exc)) from None
 
     click.echo(response)
@@ -278,7 +335,7 @@ def profile(memory_path, profile_path, clear, forget):
     help="Path to persistent memory JSON file.",
 )
 @click.option("--clear", is_flag=True, help="Clear stored memory.")
-@click.option("--n", default=10, help="Number of recent entries to show.")
+@click.option("--n", type=click.IntRange(0, 1000), default=10, help="Number of recent entries to show.")
 @click.option(
     "--search",
     default=None,
@@ -292,7 +349,8 @@ def memory(memory_path, clear, n, search):
     mem = Memory(path=memory_path)
 
     if clear:
-        mem.clear()
+        if not mem.clear():
+            raise click.ClickException("Memory could not be cleared on disk.")
         click.echo(f"Cleared memory at {memory_path}")
         return
 

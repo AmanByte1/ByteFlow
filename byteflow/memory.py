@@ -22,7 +22,7 @@ class Memory:
 
     def __init__(self, path=None, max_history=1000):
         self.path = path
-        self.max_history = max_history
+        self.max_history = max(0, max_history)
         self.history = []
 
         self._index = TextIndex()
@@ -45,14 +45,14 @@ class Memory:
 
         # keep memory bounded so the file/list can't grow forever
         if len(self.history) > self.max_history:
-            self.history = self.history[-self.max_history:]
+            self.history = self.history[-self.max_history:] if self.max_history else []
             self._index_dirty = True
 
         if self.path:
             self._save()
 
     def get_recent(self, n=5):
-        return self.history[-n:]
+        return self.history[-n:] if n > 0 else []
 
     def search(self, query, top_k=5):
         """
@@ -62,6 +62,8 @@ class Memory:
 
         Returns a list of (entry, score) tuples, highest relevance first.
         """
+        if top_k <= 0:
+            return []
         if self._index_dirty:
             self._rebuild_index()
 
@@ -77,8 +79,7 @@ class Memory:
     def clear(self):
         self.history = []
         self._index_dirty = True
-        if self.path:
-            self._save()
+        return self._save() if self.path else True
 
     # -----------------------------
     # PERSISTENCE
@@ -86,12 +87,16 @@ class Memory:
     def _save(self):
         """Write history to disk. Best-effort: a failed save shouldn't crash the agent."""
         try:
+            parent = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(parent, exist_ok=True)
             tmp_path = f"{self.path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.history, f, indent=2, ensure_ascii=False)
             os.replace(tmp_path, self.path)  # atomic write
-        except OSError as e:
-            print(f"[Memory] Warning: failed to save memory to {self.path}: {e}")
+            return True
+        except OSError:
+            print("[Memory] Warning: failed to persist memory.")
+            return False
 
     def _load(self):
         """Load history from disk. A corrupt/missing file starts fresh instead of crashing."""
@@ -99,7 +104,12 @@ class Memory:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, list):
-                self.history = data
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"[Memory] Warning: could not load memory from {self.path} ({e}). Starting fresh.")
+                valid = [entry for entry in data if isinstance(entry, dict)
+                         and isinstance(entry.get("role"), str)
+                         and isinstance(entry.get("content"), str)]
+                if len(valid) != len(data):
+                    print("[Memory] Warning: skipped malformed memory entries.")
+                self.history = valid[-self.max_history:] if self.max_history else []
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            print("[Memory] Warning: could not load memory. Starting fresh.")
             self.history = []

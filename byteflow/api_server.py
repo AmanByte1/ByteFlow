@@ -32,7 +32,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from byteflow.agent import Agent
-from byteflow.providers.ollama_provider import OllamaProvider
+from byteflow.providers.ollama_provider import OllamaProvider, OllamaProviderError
 from byteflow.providers.factory import create_provider
 from byteflow.providers.nvidia_provider import NVIDIAProviderError
 from byteflow.builtin_tools import register_builtin_tools
@@ -70,7 +70,7 @@ _error_count = 0
 
 # ── Friendly error messages ───────────────────────────────────────────────────
 def friendly_error(e: Exception) -> str:
-    if isinstance(e, NVIDIAProviderError):
+    if isinstance(e, (NVIDIAProviderError, OllamaProviderError)):
         return str(e)
     msg = str(e)
     if "model" in msg and "not found" in msg:
@@ -557,7 +557,8 @@ async def clear_memory():
     """Clear all conversation history."""
     agent = get_agent()
     try:
-        agent.memory.clear()
+        if not agent.memory.clear():
+            return JSONResponse({"ok": False, "error": "Memory could not be cleared on disk."}, 500)
         return {"ok": True, "message": "Memory cleared"}
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, 500)
@@ -686,24 +687,20 @@ def start(port: int = 7861, model=None, provider="ollama"):
         create_provider(provider, _model)
     model = _model
 
-    # Validate model exists before starting
-    try:
-        if provider != "ollama":
-            raise ImportError
-        import ollama
-        available = [m.model for m in ollama.list().models]
-        matched = next((m for m in available if model in m or m.startswith(model)), None)
-        if not matched:
-            print(f"\n  ⚠️  Model '{model}' not found in Ollama!")
-            print(f"  Available: {', '.join(available) if available else 'none'}")
-            print(f"  Fix: ollama pull {model}\n")
-            if available:
-                _model = available[0].split(":")[0]
-                print(f"  Auto-switching to: {_model}\n")
-        else:
-            _model = matched.split(":")[0] if ":" in matched else matched
-    except Exception:
-        pass
+    # Resolve an alias/tag exactly; do not silently switch to another model.
+    if provider == "ollama":
+        from byteflow.model_registry import resolve_model
+        from byteflow.diagnostics import installed_model, probe_ollama_models
+        _model = resolve_model(model)
+        try:
+            available = probe_ollama_models()
+            matched = installed_model(_model, available)
+            if matched:
+                _model = matched
+            else:
+                print(f"Requested model {_model} is unavailable. Run byteflow doctor or ollama pull {_model}. No automatic model switch.")
+        except (ValueError, OSError, TimeoutError):
+            print("Could not verify local Ollama. Run byteflow doctor.")
 
     # Auto-start background services
     try:

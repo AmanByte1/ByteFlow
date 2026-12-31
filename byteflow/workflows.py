@@ -116,82 +116,93 @@ def check_trigger(trigger: dict) -> bool:
 # Actions
 # ══════════════════════════════════════════════════════════════
 
-def run_action(action: dict) -> str:
-    """Execute a workflow action. Returns result string."""
+def _action_result(action: dict) -> tuple[bool, str]:
+    """Execute an explicitly configured action and retain its real outcome."""
     kind = action.get("kind", "")
-
-    if kind == "shell":
-        cmd = action.get("command", "")
-        try:
+    try:
+        if kind == "shell":
+            cmd = action.get("command", "")
+            if not isinstance(cmd, str) or not cmd.strip():
+                return False, "Shell action requires a command."
             result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
-            return result.stdout.strip() or result.stderr.strip() or f"[exit {result.returncode}]"
-        except Exception as e:
-            return f"Error: {e}"
-
-    elif kind == "notify":
-        title = action.get("title", "ByteFlow")
-        body = action.get("body", "")
-        system = __import__("platform").system()
-        try:
+            output = (result.stdout or "").strip() or (result.stderr or "").strip()
+            if result.returncode != 0:
+                return False, f"[exit {result.returncode}] {output}".strip()
+            return True, output or "[exit 0]"
+        if kind == "notify":
+            title = action.get("title", "ByteFlow")
+            body = action.get("body", "")
+            system = __import__("platform").system()
             if system == "Windows":
-                subprocess.run(["msg", "*", f"{title}: {body}"], capture_output=True)
+                args = ["msg", "*", f"{title}: {body}"]
             elif system == "Darwin":
-                subprocess.run(["osascript", "-e", f'display notification "{body}" with title "{title}"'])
+                # Pass user text as script arguments, not interpolated AppleScript.
+                args = ["osascript", "-e", 'on run argv', "-e",
+                        'display notification (item 2 of argv) with title (item 1 of argv)',
+                        "-e", 'end run', title, body]
             else:
-                subprocess.run(["notify-send", title, body])
-            return f"Notification sent: {title}"
-        except Exception as e:
-            return f"Notify error: {e}"
-
-    elif kind == "telegram":
-        from byteflow.integrations import get_integrations
-        ig = get_integrations()
-        result = ig.telegram.send(action.get("message", "ByteFlow alert"))
-        return "Telegram sent" if result.get("ok") else f"Telegram error: {result.get('error')}"
-
-    elif kind == "email":
-        from byteflow.integrations import get_integrations
-        ig = get_integrations()
-        result = ig.email.send(
-            to=action.get("to", ""),
-            subject=action.get("subject", "ByteFlow Alert"),
-            body=action.get("body", ""),
-        )
-        return "Email sent" if result.get("ok") else f"Email error: {result.get('error')}"
-
-    elif kind == "slack":
-        from byteflow.integrations import get_integrations
-        ig = get_integrations()
-        result = ig.slack.send(action.get("message", "ByteFlow alert"))
-        return "Slack sent" if result.get("ok") else f"Slack error: {result.get('error')}"
-
-    elif kind == "shortcut":
-        shortcut_id = action.get("shortcut_id", "")
-        from byteflow.settings import get_settings
-        shortcuts = get_settings().get_shortcuts()
-        sc = next((s for s in shortcuts if s["id"] == shortcut_id), None)
-        if not sc:
-            return f"Shortcut '{shortcut_id}' not found"
-        results = []
-        for step in sc.get("steps", []):
-            r = subprocess.run(step, shell=True, capture_output=True, text=True, timeout=30)
-            results.append(r.stdout.strip() or r.stderr.strip())
-        return "\n".join(results)
-
-    elif kind == "kill_process":
-        name = action.get("process", "")
-        try:
-            import psutil
+                args = ["notify-send", title, body]
+            result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+            if result.returncode != 0:
+                return False, f"Notification failed (exit {result.returncode})."
+            return True, f"Notification sent: {title}"
+        if kind in {"telegram", "email", "slack"}:
+            from byteflow.integrations import get_integrations
+            ig = get_integrations()
+            if kind == "telegram":
+                result = ig.telegram.send(action.get("message", "ByteFlow alert"))
+            elif kind == "email":
+                result = ig.email.send(to=action.get("to", ""), subject=action.get("subject", "ByteFlow Alert"),
+                                       body=action.get("body", ""))
+            else:
+                result = ig.slack.send(action.get("message", "ByteFlow alert"))
+            label = {"telegram": "Telegram", "email": "Email", "slack": "Slack"}[kind]
+            return (True, f"{label} sent") if result.get("ok") else (False, f"{label} error: {result.get('error', 'unknown error')}")
+        if kind == "shortcut":
+            shortcut_id = action.get("shortcut_id", "")
+            from byteflow.settings import get_settings
+            sc = next((item for item in get_settings().get_shortcuts() if item["id"] == shortcut_id), None)
+            if not sc:
+                return False, f"Shortcut '{shortcut_id}' not found"
+            results = []
+            ok = True
+            for step in sc.get("steps", []):
+                result = subprocess.run(step, shell=True, capture_output=True, text=True, timeout=30)
+                output = (result.stdout or "").strip() or (result.stderr or "").strip()
+                if result.returncode != 0:
+                    ok = False
+                    output = f"[exit {result.returncode}] {output}".strip()
+                results.append(output)
+            return ok, "\n".join(results)
+        if kind == "kill_process":
+            name = action.get("process", "")
+            if not isinstance(name, str) or not name.strip():
+                return False, "Process action requires a nonempty process name."
+            try:
+                import psutil
+            except ImportError:
+                return False, "psutil not installed"
             killed = []
-            for p in psutil.process_iter(["name"]):
-                if name.lower() in p.name().lower():
-                    p.terminate()
-                    killed.append(p.name())
-            return f"Killed: {', '.join(killed)}" if killed else f"No process '{name}' found"
-        except ImportError:
-            return "psutil not installed"
+            for process in psutil.process_iter(["name"]):
+                if name.lower() in process.name().lower():
+                    process.terminate()
+                    killed.append(process.name())
+            return (True, f"Killed: {', '.join(killed)}") if killed else (False, f"No process '{name}' found")
+        return False, f"Unknown action: {kind}"
+    except subprocess.TimeoutExpired:
+        return False, "Action timed out."
+    except Exception as exc:
+        return False, f"Action failed: {type(exc).__name__}."
 
-    return f"Unknown action: {kind}"
+
+def run_action(action: dict) -> str:
+    """Compatibility API: return the action's display message."""
+    return _action_result(action)[1]
+
+
+def _run_actions(actions):
+    outcomes = [_action_result(action) for action in actions]
+    return all(ok for ok, _ in outcomes), [message for _, message in outcomes]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -266,11 +277,7 @@ class WorkflowEngine:
                 try:
                     fired = check_trigger(wf.trigger)
                     if fired:
-                        results = []
-                        ok = True
-                        for action in wf.actions:
-                            result = run_action(action)
-                            results.append(result)
+                        ok, results = _run_actions(wf.actions)
                         wf.last_fired = now
                         wf.run_count += 1
                         run = WorkflowRun(
@@ -321,15 +328,13 @@ class WorkflowEngine:
         wf = self._workflows.get(workflow_id)
         if not wf:
             return {"ok": False, "error": "Not found"}
-        results = []
-        for action in wf.actions:
-            results.append(run_action(action))
+        ok, results = _run_actions(wf.actions)
         wf.run_count += 1
         run = WorkflowRun(ts=datetime.now().isoformat(), trigger_fired=True,
-                          action_result="\n".join(results), ok=True)
+                          action_result="\n".join(results), ok=ok)
         wf.runs = (wf.runs + [run.to_dict()])[-20:]
         self._save()
-        return {"ok": True, "results": results}
+        return {"ok": ok, "results": results}
 
     def all(self) -> list[dict]:
         return [wf.to_dict() for wf in self._workflows.values()]
