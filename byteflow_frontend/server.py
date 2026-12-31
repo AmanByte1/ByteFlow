@@ -288,35 +288,66 @@ def start_server(host="0.0.0.0", port=7860, core_url="http://localhost:7861",
         print("\nLAN login: byteflow / " + _access_token)
         print("Use only on a trusted private network; plain HTTP is not encrypted.\n")
 
-    ip = get_local_ip()
+    ip = get_local_ip() if host not in _loopback_host else "127.0.0.1"
     phone_url = f"http://{ip}:{port}"
 
     print("\n" + "=" * 52)
     print("  ByteFlow Frontend  (lightweight proxy)")
     print("=" * 52)
-    print(f"  Phone URL : {phone_url}")
+    if host not in _loopback_host:
+        print(f"  Phone URL : {phone_url}")
     print(f"  Local     : http://localhost:{port}")
     print(f"  Core API  : {core_url}")
     print("=" * 52)
     print()
 
-    if with_core:
-        import subprocess, sys
-        subprocess.Popen(
-            [sys.executable, "-m", "byteflow.api_server", "--provider", provider] + (["--model", model] if model else []),
-            cwd=str(HERE.parent)
-        )
-        print(f"  Started ByteFlow core on {core_url}")
-        import time; time.sleep(2)
+    child = None
+    try:
+        if with_core:
+            import subprocess, sys, socket, time
+            core_port = target.port or 80
+            # Do not attach to or stop a pre-existing process.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex(("127.0.0.1", core_port)) == 0:
+                    raise RuntimeError(f"Core port {core_port} is already in use. Choose another --core-port.")
+            child = subprocess.Popen(
+                [sys.executable, "-m", "byteflow.api_server", "--port", str(core_port),
+                 "--provider", provider] + (["--model", model] if model else []),
+            )
+            deadline = time.monotonic() + 20
+            with httpx.Client(trust_env=False, timeout=1) as client:
+                while time.monotonic() < deadline:
+                    if child.poll() is not None:
+                        raise RuntimeError("ByteFlow core exited before it was ready. Run byteflow doctor.")
+                    try:
+                        response = client.get(f"{CORE_URL}/health")
+                        if response.status_code == 200 and response.json().get("ok") is True:
+                            break
+                    except (httpx.HTTPError, ValueError):
+                        pass
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError("ByteFlow core did not become ready within 20 seconds. Run byteflow doctor.")
+            print(f"  Core ready: {core_url}")
 
-    print("  Scan with your phone:\n")
-    print_qr(phone_url)
-    print()
+        if host not in _loopback_host:
+            print("  Scan with your phone:\n")
+            print_qr(phone_url)
+            print()
+        if open_browser:
+            import webbrowser
+            webbrowser.open(f"http://localhost:{port}")
 
-    if open_browser:
-        import webbrowser; webbrowser.open(f"http://localhost:{port}")
-
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
