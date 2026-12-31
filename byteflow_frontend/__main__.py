@@ -21,7 +21,8 @@ def main():
     p.add_argument("--host",     default="0.0.0.0")
     p.add_argument("--port",     type=int, default=7860)
     p.add_argument("--core-url", default="http://localhost:7861", dest="core_url")
-    p.add_argument("--model",    default="llama3", help="Model for --with-core")
+    p.add_argument("--model",    default=None, help="Model for --with-core")
+    p.add_argument("--provider", choices=["ollama", "nvidia"], default="ollama", help="Provider for --with-core")
     p.add_argument("--with-core", action="store_true", dest="with_core",
                    help="Also start byteflow core API server")
     p.add_argument("--open",     action="store_true", help="Open browser")
@@ -34,6 +35,7 @@ def main():
         open_browser=args.open,
         with_core=args.with_core,
         model=args.model,
+        provider=args.provider,
     )
 
 

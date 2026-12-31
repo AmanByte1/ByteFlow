@@ -10,7 +10,7 @@ authors = [
   { name="Aman", email="saiaman021005@gmail.com" }
 ]
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
   "click>=8.0",
 ]
@@ -18,14 +18,20 @@ dependencies = [
 [project.optional-dependencies]
 ollama = ["ollama"]
 dev = ["pytest"]
+server = ["fastapi", "uvicorn", "httpx", "pydantic", "qrcode", "psutil", "pyperclip"]
+providers = ["aiohttp"]
 clipboard = ["pyperclip"]
 voice = ["pyttsx3", "vosk", "sounddevice"]
 embeddings = ["sentence-transformers"]
 documents = ["pypdf", "python-docx"]
 intents = ["scikit-learn"]
 
-[tool.setuptools]
-packages = ["byteflow", "byteflow.providers"]
+[tool.setuptools.packages.find]
+include = ["byteflow", "byteflow.*", "byteflow_automator", "byteflow_automator.*", "byteflow_frontend", "byteflow_frontend.*"]
+
+[tool.setuptools.package-data]
+byteflow = ["templates/*.html", "extensions/**/*.py", "extensions/*.md"]
+byteflow_frontend = ["static/*.html"]
 
 [project.scripts]
 byteflow = "byteflow.cli:cli"

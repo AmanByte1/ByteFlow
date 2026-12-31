@@ -20,8 +20,7 @@ from typing import Optional
 from datetime import datetime
 
 try:
-    from fastapi import FastAPI, HTTPException, BackgroundTasks
-    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
     from fastapi.responses import JSONResponse
     from pydantic import BaseModel
     import uvicorn
@@ -34,15 +33,36 @@ sys.path.insert(0, str(ROOT))
 
 from byteflow.agent import Agent
 from byteflow.providers.ollama_provider import OllamaProvider
+from byteflow.providers.factory import create_provider
+from byteflow.providers.nvidia_provider import NVIDIAProviderError
 from byteflow.builtin_tools import register_builtin_tools
 
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(title="ByteFlow Core API", version="2.0.0", docs_url="/docs")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+@app.middleware("http")
+async def protect_core(request: Request, call_next):
+    # Core must remain loopback-only; reject DNS rebinding and cross-origin requests.
+    host = request.headers.get("host", "").lower()
+    from urllib.parse import urlsplit
+    try:
+        hostname = urlsplit("//" + host).hostname
+    except ValueError:
+        hostname = None
+    if hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return JSONResponse({"ok": False, "error": "Core is loopback-only."}, 403)
+    if request.client is None or request.client.host not in {"127.0.0.1", "::1", "localhost"}:
+        return JSONResponse({"ok": False, "error": "Core is loopback-only."}, 403)
+    origin = request.headers.get("origin")
+    if origin and origin not in {f"http://{host}", f"https://{host}"}:
+        return JSONResponse({"ok": False, "error": "Cross-origin request denied."}, 403)
+    if _provider == "nvidia" and (request.url.path in {"/kb/ask", "/automate/nl"} or (request.url.path.startswith("/settings/shortcuts/") and request.url.path.endswith("/run"))):
+        return JSONResponse({"ok": False, "error": "This mode requires local Ollama."}, 403)
+    return await call_next(request)
 
 _agent = None
 _automator = None
 _model = "llama2"
+_provider = "ollama"
 _start_time = time.time()
 _request_count = 0
 _error_count = 0
@@ -50,6 +70,8 @@ _error_count = 0
 
 # ── Friendly error messages ───────────────────────────────────────────────────
 def friendly_error(e: Exception) -> str:
+    if isinstance(e, NVIDIAProviderError):
+        return str(e)
     msg = str(e)
     if "model" in msg and "not found" in msg:
         return (
@@ -73,10 +95,10 @@ def friendly_error(e: Exception) -> str:
 def get_agent() -> Agent:
     global _agent
     if _agent is None:
-        provider = OllamaProvider(model=_model)
-        _agent = Agent(provider=provider)
+        provider = create_provider(_provider, _model)
+        _agent = Agent(provider=provider, memory_path=False, learn=False) if _provider == "nvidia" else Agent(provider=provider)
         register_builtin_tools(_agent)
-        auto = get_automator()
+        auto = get_automator() if _provider == "ollama" else None
         if auto:
             from byteflow.tools import Tool
             for task in auto.registry.all():
@@ -149,6 +171,7 @@ async def status():
     return {
         "status": "online",
         "model": _model,
+        "provider": _provider,
         "uptime_seconds": uptime,
         "uptime_human": f"{uptime // 3600}h {(uptime % 3600) // 60}m",
         "requests_total": _request_count,
@@ -169,7 +192,9 @@ async def health():
 
 @app.get("/models")
 async def models():
-    """List models available in Ollama."""
+    """List models; remote mode reports only the configured model."""
+    if _provider == "nvidia":
+        return {"models": [_model] if _model else [], "current": _model, "provider": _provider}
     try:
         import ollama
         result = ollama.list()
@@ -191,8 +216,8 @@ async def chat(req: ChatRequest):
         # Auto-inject KB context if KB has indexed content
         msg = req.message
         try:
-            kb = get_kb()
-            if kb._chunks:
+            kb = get_kb() if _provider == "ollama" else None
+            if kb is not None and kb._chunks:
                 context = kb.get_context(req.message, top_k=2)
                 if context:
                     msg = f"{context}\n\nUser: {req.message}"
@@ -205,7 +230,7 @@ async def chat(req: ChatRequest):
                 timeout=req.timeout
             )
 
-        if req.mode == "chat":
+        if _provider == "nvidia" or req.mode == "chat":
             response = await _run_with_timeout(agent.chat, msg)
 
         elif req.mode == "search":
@@ -234,16 +259,19 @@ async def chat(req: ChatRequest):
             raw = await _run_with_timeout(agent.run, msg)
             response = str(raw) if not isinstance(raw, str) else raw
 
-        # Save to persistent chat history
-        try:
-            h = get_history()
-            h.add_message("user", req.message, req.mode)
-            h.add_message("assistant", response, req.mode)
-        except Exception:
-            pass
+        # Keep NVIDIA sessions ephemeral and separate from local history.
+        session_id = None
+        if _provider == "ollama":
+            try:
+                h = get_history()
+                h.add_message("user", req.message, req.mode)
+                h.add_message("assistant", response, req.mode)
+                session_id = h.active.session_id
+            except Exception:
+                pass
 
         return {"response": response, "mode": req.mode, "ok": True,
-                "session_id": get_history().active.session_id}
+                "session_id": session_id}
 
     except asyncio.TimeoutError:
         _error_count += 1
@@ -271,7 +299,7 @@ async def voice(req: VoiceRequest):
         agent = get_agent()
         loop = asyncio.get_event_loop()
         response = await asyncio.wait_for(
-            loop.run_in_executor(None, agent.run, req.text),
+            loop.run_in_executor(None, agent.chat if _provider == "nvidia" else agent.run, req.text),
             timeout=90
         )
         return {
@@ -394,7 +422,7 @@ async def code_assistant(req: CodeRequest):
                 f"Respond with the code and a brief explanation."
             )
 
-        if req.execute and req.language == "python":
+        if req.execute and req.language == "python" and _provider == "ollama":
             result = await asyncio.wait_for(
                 loop.run_in_executor(None, lambda: agent.code(prompt, execute=True)),
                 timeout=60
@@ -518,7 +546,7 @@ async def save_memory(req: MemoryRequest):
     """Explicitly save a fact to ByteFlow's memory."""
     agent = get_agent()
     try:
-        agent.memory.save(req.key, req.value)
+        agent.memory.add("user", f"{req.key}: {req.value}")
         return {"ok": True, "saved": {req.key: req.value}}
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, 500)
@@ -648,12 +676,20 @@ async def tasks(category: Optional[str] = None):
 
 
 # ── Launcher ──────────────────────────────────────────────────────────────────
-def start(port: int = 7861, model: str = "llama2"):
-    global _model
-    _model = model
+def start(port: int = 7861, model=None, provider="ollama"):
+    global _model, _provider, _agent
+    _provider = provider
+    _model = model or (os.environ.get("NVIDIA_MODEL") if provider == "nvidia" else "llama3")
+    _agent = None
+    if provider == "nvidia":
+        # Validate configuration locally; do not call the external API.
+        create_provider(provider, _model)
+    model = _model
 
     # Validate model exists before starting
     try:
+        if provider != "ollama":
+            raise ImportError
         import ollama
         available = [m.model for m in ollama.list().models]
         matched = next((m for m in available if model in m or m.startswith(model)), None)
@@ -694,19 +730,12 @@ def start(port: int = 7861, model: str = "llama2"):
     print(f"{'='*48}")
     print(f"  URL   : http://localhost:{port}")
     print(f"  Docs  : http://localhost:{port}/docs")
-    print(f"  Model : {_model}")
+    print(f"  Model : {_model} ({_provider})")
     print(f"{'='*48}\n")
 
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 
-if __name__ == "__main__":
-    import argparse
-    p = argparse.ArgumentParser()
-    p.add_argument("--port", type=int, default=7861)
-    p.add_argument("--model", default="llama3")
-    args = p.parse_args()
-    start(args.port, args.model)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -767,7 +796,6 @@ async def plugin_create(req: PluginCreateRequest):
 # ══════════════════════════════════════════════════════════════════════════════
 
 from byteflow.device_manager import get_device_manager
-from fastapi import Request
 
 class DeviceHeartbeatRequest(BaseModel):
     device_id: str
@@ -857,7 +885,7 @@ async def settings_update(req: SettingsUpdateRequest):
     s = get_settings()
     result = s.update(req.changes)
     # If model changed, reset agent so it picks up new model
-    if "model" in req.changes and result["ok"]:
+    if "model" in req.changes and result["ok"] and _provider == "ollama":
         global _agent, _model
         _model = req.changes["model"]
         _agent = None
@@ -1277,3 +1305,16 @@ async def workflow_run(wid: str):
     eng = get_workflow_engine()
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(None, lambda: eng.trigger_now(wid))
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", type=int, default=7861)
+    p.add_argument("--provider", choices=["ollama", "nvidia"], default="ollama")
+    p.add_argument("--model", default=None)
+    args = p.parse_args()
+    try:
+        start(args.port, args.model, args.provider)
+    except NVIDIAProviderError as exc:
+        p.exit(2, f"ByteFlow: {exc}\n")
