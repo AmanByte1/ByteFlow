@@ -2,6 +2,8 @@ import os
 import click
 from .agent import Agent, DEFAULT_PERSONALITY
 from .providers.ollama_provider import OllamaProvider
+from .providers.factory import create_provider
+from .providers.nvidia_provider import NVIDIAProviderError
 from .builtin_tools import register_builtin_tools
 from .desktop_tools import register_desktop_tools, launch, list_shortcuts
 
@@ -40,7 +42,7 @@ def _load_extensions(agent, skip_default=False, extra_paths=None):
 @click.group()
 def cli():
     """
-    ByteFlow - a lightweight, fully offline AI agent framework powered by Ollama.
+    ByteFlow - a local-first AI agent framework powered by Ollama, with optional NVIDIA API access.
 
     \b
     Common commands:
@@ -62,9 +64,25 @@ def cli():
     pass
 
 
+def _select_provider(provider, model):
+    try:
+        return create_provider(provider, model)
+    except (NVIDIAProviderError, ImportError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+def _remote_settings(provider, memory_path, no_learn=False):
+    if provider == "nvidia":
+        # Existing local memory/profile may contain private information.
+        # The cloud mode operates on a fresh ephemeral conversation instead.
+        return False, True
+    return memory_path, no_learn
+
+
 @cli.command()
 @click.argument("request")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -72,8 +90,8 @@ def cli():
 )
 @click.option(
     "--execute/--no-execute",
-    default=True,
-    help="Run the generated code in a sandboxed subprocess and show its output (default: on).",
+    default=None,
+    help="Run generated code (local Ollama only); defaults on for Ollama.",
 )
 @click.option("--timeout", default=10, help="Execution timeout in seconds.")
 @click.option(
@@ -81,15 +99,21 @@ def cli():
     is_flag=True,
     help="Don't extract durable facts from this exchange into the profile.",
 )
-def code(request, model, memory_path, execute, timeout, no_learn):
+def code(request, model, provider, memory_path, execute, timeout, no_learn):
     """Coding mode: generate (and by default run) Python code for a request."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path, learn=not no_learn)
+    memory_path, no_learn = _remote_settings(provider, memory_path, no_learn)
+    if provider == "nvidia" and execute:
+        raise click.ClickException("Execution of NVIDIA-generated code is disabled; use local Ollama.")
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
 
-    result = agent.code(request, execute=execute, timeout=timeout)
+    try:
+        result = agent.code(request, execute=(provider == "ollama" if execute is None else execute), timeout=timeout)
+    except NVIDIAProviderError as exc:
+        raise click.ClickException(str(exc)) from None
 
     click.echo("=== CODE ===")
     click.echo(result["code"])
@@ -105,7 +129,8 @@ def code(request, model, memory_path, execute, timeout, no_learn):
 
 @cli.command()
 @click.argument("prompt")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -134,21 +159,27 @@ def code(request, model, memory_path, execute, timeout, no_learn):
          "byteflow/extensions/ (e.g. a sibling project like DataLab). "
          "Repeatable: --extension-path X --extension-path Y",
 )
-def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_extensions, extension_path):
+def run(prompt, model, provider, memory_path, no_builtin_tools, enable_desktop_tools, no_extensions, extension_path):
     """Run the ByteFlow agent (planner + tools, falls back to chat)."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path)
+    memory_path, no_learn = _remote_settings(provider, memory_path)
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
     if not no_builtin_tools:
         register_builtin_tools(agent)
+    if provider == "nvidia" and (enable_desktop_tools or extension_path):
+        raise click.ClickException("Desktop tools and external extensions require local Ollama.")
     if enable_desktop_tools:
         register_desktop_tools(agent)
-    if not no_extensions or extension_path:
+    if provider == "ollama" and (not no_extensions or extension_path):
         _load_extensions(agent, skip_default=no_extensions, extra_paths=extension_path)
 
-    result = agent.run(prompt)
+    try:
+        result = agent.run(prompt) if provider == "ollama" else agent.chat(prompt)
+    except NVIDIAProviderError as exc:
+        raise click.ClickException(str(exc)) from None
 
     if isinstance(result, dict) and "code" in result:
         # run() routed this to code mode
@@ -168,7 +199,8 @@ def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_e
 
 @cli.command()
 @click.argument("message")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -184,17 +216,21 @@ def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_e
     is_flag=True,
     help="Don't extract durable facts from this conversation into the profile.",
 )
-def chat(message, model, memory_path, no_personality, no_learn):
+def chat(message, model, provider, memory_path, no_personality, no_learn):
     """Chat directly with the agent (general Q&A, code help, explanations)."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path, learn=not no_learn)
+    memory_path, no_learn = _remote_settings(provider, memory_path, no_learn)
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
     if no_personality:
         agent.personality = None
 
-    response = agent.chat(message)
+    try:
+        response = agent.chat(message)
+    except NVIDIAProviderError as exc:
+        raise click.ClickException(str(exc)) from None
 
     click.echo(response)
 
