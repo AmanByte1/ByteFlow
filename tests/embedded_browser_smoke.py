@@ -1,4 +1,11 @@
 """Manual optional native Qt WebEngine smoke, using only a local synthetic site."""
+import sys
+
+import os
+
+if __name__ != "__main__" or (sys.argv[1:] != ["--show-window"] and os.getenv("QT_QPA_PLATFORM") != "offscreen"):
+    raise SystemExit("Manual GUI check only. Pass --show-window when a visible window is welcome.")
+
 import http.server
 import threading
 from PySide6.QtCore import QTimer
