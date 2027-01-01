@@ -50,6 +50,8 @@ def cli():
     Start here:
       byteflow doctor                         check local setup without inference
       byteflow start                          launch laptop chat UI and core
+      byteflow start --browser                opt-in browser lab with manual approvals
+      byteflow browse https://example.com      control Chromium from your terminal
       byteflow start --lan                    phone UI on trusted local Wi-Fi
       byteflow chat "hello"                    plain conversation
 
@@ -118,9 +120,12 @@ def doctor(provider, model, ui, as_json):
 @click.option("--port", type=click.IntRange(1, 65535), default=7860, show_default=True)
 @click.option("--core-port", type=click.IntRange(1, 65535), default=7861, show_default=True)
 @click.option("--open", "open_browser", is_flag=True, help="Open your laptop browser.")
-def start(provider, model, lan, port, core_port, open_browser):
+@click.option("--browser", "enable_browser", is_flag=True, help="Enable the local-only Chromium browser lab.")
+def start(provider, model, lan, port, core_port, open_browser, enable_browser):
     """Launch the core and web UI together; Ctrl+C stops both."""
     from .diagnostics import check_setup
+    if enable_browser and (lan or provider != "ollama"):
+        raise click.ClickException("Browser Lab requires local Ollama and loopback UI; omit --lan and --provider nvidia.")
     if port == core_port:
         raise click.ClickException("The frontend and core need different ports.")
     report = check_setup(provider, model, ui=True)
@@ -131,8 +136,63 @@ def start(provider, model, lan, port, core_port, open_browser):
     try:
         start_server(host="0.0.0.0" if lan else "127.0.0.1", port=port,
                      core_url=f"http://127.0.0.1:{core_port}", open_browser=open_browser,
-                     with_core=True, model=model, provider=provider)
+                     with_core=True, model=model, provider=provider, enable_browser=enable_browser)
     except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@cli.command()
+@click.argument("url")
+@click.option("--goal", default=None, help="Ask local Ollama to propose one next step at a time.")
+@click.option("--model", default=None, help="Local Ollama model for proposals.")
+@click.option("--headless", is_flag=True, help="Run without a visible browser window.")
+@click.option("--channel", type=click.Choice(["chrome", "msedge"]), default=None)
+@click.option("--allow-origin", multiple=True, help="Additional exact HTTP(S) origin, for example a CDN.")
+def browse(url, goal, model, headless, channel, allow_origin):
+    """Open an isolated browser and review every AI/manual action."""
+    import asyncio, json
+    from .browser_control import BrowserSession, BrowserControlError, local_planner
+    from .diagnostics import probe_ollama_models
+    async def session():
+        browser=BrowserSession(headless=headless,channel=channel)
+        try:
+            state=await browser.open(url,allow_origin)
+            provider=None
+            if goal:
+                # Verify the model endpoint is local before transmitting page text.
+                probe_ollama_models()
+                provider=_select_provider("ollama",model)
+            for _ in range(100):
+                click.echo(json.dumps(state,ensure_ascii=False,indent=2))
+                if goal:
+                    try:
+                        proposed=await asyncio.to_thread(local_planner,provider,goal,state)
+                    except BrowserControlError as exc:
+                        click.echo(str(exc)); proposed=None
+                    if proposed:
+                        click.echo("Proposed: "+json.dumps(proposed,ensure_ascii=False))
+                        if click.confirm("Approve this exact step?",default=False):
+                            state=await browser.perform(proposed,state["revision"])
+                            if state.get("done"): click.echo(state["answer"]); return
+                            continue
+                command=click.prompt('Action JSON, "snapshot", or "quit"',default="quit")
+                if command=="quit": return
+                if command=="snapshot": state=await browser.snapshot(); continue
+                try:
+                    raw=json.loads(command)
+                    from .browser_control import validate_action
+                    action=validate_action(raw)
+                    click.echo("Proposed: "+json.dumps(action,ensure_ascii=False))
+                    if click.confirm("Approve this exact step?",default=False):
+                        state=await browser.perform(action,state["revision"])
+                        if state.get("done"): click.echo(state["answer"]); return
+                except (ValueError,BrowserControlError) as exc:
+                    click.echo(f"Not executed: {exc}")
+        finally:
+            await browser.close()
+    try:
+        asyncio.run(session())
+    except (BrowserControlError,OllamaProviderError,ValueError,OSError) as exc:
         raise click.ClickException(str(exc)) from None
 
 

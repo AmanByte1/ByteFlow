@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ollama = ["ollama"]
+browser = ["playwright>=1.51,<2"]
 dev = ["pytest"]
 server = ["fastapi", "uvicorn", "httpx", "pydantic", "qrcode", "psutil", "pyperclip"]
 providers = ["aiohttp"]

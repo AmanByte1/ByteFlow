@@ -204,6 +204,116 @@ async def models():
         return {"models": [], "current": _model, "error": friendly_error(e)}
 
 
+# Browser Lab is explicitly opt-in; no browser tools in the regular chat registry.
+_browser_enabled = False
+_browser_session = None
+_browser_gate = asyncio.Lock()
+
+class BrowserOpenRequest(BaseModel):
+    url: str
+    origins: list[str] = []
+    headless: bool = False
+    channel: Optional[str] = None
+
+class BrowserActionRequest(BaseModel):
+    action: dict
+    revision: int
+    approved: bool = False
+
+class BrowserGoalRequest(BaseModel):
+    goal: str
+
+def browser_allowed():
+    if not _browser_enabled or _provider != "ollama":
+        raise HTTPException(403,"Browser Lab is disabled. Start with byteflow start --browser (local Ollama only).")
+
+def current_browser():
+    browser_allowed()
+    if _browser_session is None:
+        raise HTTPException(409,"Start a browser session first.")
+    return _browser_session
+
+def browser_error(exc):
+    from byteflow.browser_control import BrowserControlError
+    return JSONResponse({"ok":False,"error":str(exc) if isinstance(exc,BrowserControlError) else "Browser operation failed; check the browser and try again."},400)
+
+@app.get("/browser/status")
+async def browser_status():
+    return {"ok":True,"enabled":_browser_enabled and _provider=="ollama","open":_browser_session is not None}
+
+@app.post("/browser/open")
+async def browser_open(req: BrowserOpenRequest):
+    global _browser_session
+    browser_allowed()
+    if req.channel not in {None,"chrome","msedge"}:
+        return JSONResponse({"ok":False,"error":"Unknown browser channel."},400)
+    async with _browser_gate:
+        if _browser_session is not None:
+            return JSONResponse({"ok":False,"error":"Close the previous session first."},409)
+        from byteflow.browser_control import BrowserSession
+        candidate=BrowserSession(headless=req.headless,channel=req.channel)
+        try:
+            state=await candidate.open(req.url,req.origins)
+            _browser_session=candidate
+            return state
+        except Exception as exc:
+            await candidate.close()
+            return browser_error(exc)
+
+@app.post("/browser/snapshot")
+async def browser_snapshot():
+    session=current_browser()
+    try: return await session.snapshot()
+    except Exception as exc: return browser_error(exc)
+
+@app.post("/browser/screenshot")
+async def browser_screenshot():
+    import base64
+    session=current_browser()
+    try: return {"ok":True,"png":base64.b64encode(await session.screenshot()).decode("ascii")}
+    except Exception as exc: return browser_error(exc)
+
+@app.post("/browser/propose")
+async def browser_propose(req: BrowserGoalRequest):
+    session=current_browser()
+    from byteflow.browser_control import local_planner
+    from byteflow.diagnostics import probe_ollama_models
+    try:
+        state=await session.snapshot()
+        # Model page data remains local; refuse configured non-loopback Ollama endpoints.
+        await asyncio.to_thread(probe_ollama_models)
+        provider=create_provider("ollama",_model)
+        action=await asyncio.to_thread(local_planner,provider,req.goal,state)
+        return {"ok":True,"proposal":action,"revision":state["revision"],"snapshot":state,
+                "requires_approval":True}
+    except Exception as exc: return browser_error(exc)
+
+@app.post("/browser/action")
+async def browser_action(req: BrowserActionRequest):
+    session=current_browser()
+    if not req.approved:
+        return JSONResponse({"ok":False,"error":"Explicit approval is required for every step."},403)
+    try: return await session.perform(req.action,req.revision)
+    except Exception as exc: return browser_error(exc)
+
+@app.post("/browser/close")
+async def browser_close():
+    global _browser_session
+    browser_allowed()
+    async with _browser_gate:
+        if _browser_session is not None:
+            await _browser_session.close()
+            _browser_session=None
+    return {"ok":True}
+
+@app.on_event("shutdown")
+async def browser_shutdown():
+    global _browser_session
+    if _browser_session is not None:
+        await _browser_session.close()
+        _browser_session=None
+
+
 # ── Routes — Chat ─────────────────────────────────────────────────────────────
 @app.post("/chat")
 async def chat(req: ChatRequest):
@@ -677,7 +787,9 @@ async def tasks(category: Optional[str] = None):
 
 
 # ── Launcher ──────────────────────────────────────────────────────────────────
-def start(port: int = 7861, model=None, provider="ollama"):
+def start(port: int = 7861, model=None, provider="ollama", enable_browser=False):
+    global _browser_enabled
+    _browser_enabled = bool(enable_browser and provider == "ollama")
     global _model, _provider, _agent
     _provider = provider
     _model = model or (os.environ.get("NVIDIA_MODEL") if provider == "nvidia" else "llama3")
@@ -1310,8 +1422,9 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=7861)
     p.add_argument("--provider", choices=["ollama", "nvidia"], default="ollama")
     p.add_argument("--model", default=None)
+    p.add_argument("--browser", action="store_true", help="Enable local-only Browser Lab")
     args = p.parse_args()
     try:
-        start(args.port, args.model, args.provider)
+        start(args.port, args.model, args.provider, enable_browser=args.browser)
     except NVIDIAProviderError as exc:
         p.exit(2, f"ByteFlow: {exc}\n")

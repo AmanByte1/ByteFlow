@@ -153,3 +153,7 @@ only for the owner; this is not a multi-user production security boundary.
 `python -m pytest tests -q` runs the full suite when pytest is installed.
 `python -m unittest discover -s tests -p test_review_hardening.py` runs the
 new provider, CLI, HTTP and permission tests offline.
+
+## Browser Lab (optional)
+
+Use local Chromium with step-by-step approval: install `python -m pip install -e ".[ollama,server,browser]"`, run `python -m playwright install chromium`, then `byteflow start --browser --open`. The Browser page provides live screenshots, manual page controls, and local Ollama action suggestions. CLI: `byteflow browse https://example.com --goal "Summarize the page"`. See [Browser Lab guide](BROWSER_LAB.md).
