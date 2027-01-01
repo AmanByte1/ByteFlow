@@ -131,9 +131,10 @@ def local_planner(provider, goal: str, snapshot: dict) -> dict:
 
 class BrowserSession:
     """One ephemeral, isolated Chromium window, bound to the current async loop."""
-    def __init__(self, *, headless=False, channel=None):
+    def __init__(self, *, headless=False, channel=None, read_only=False):
         self.headless=headless
         self.channel=channel
+        self.read_only=read_only
         self.pw=self.browser=self.context=self.page=None
         self.origins=set()
         self.revision=0
@@ -173,7 +174,7 @@ class BrowserSession:
             allowed=origin(route.request.url) in self.origins
         except BrowserControlError:
             allowed=False
-        if allowed: await route.continue_()
+        if allowed and (not self.read_only or route.request.method in {"GET","HEAD"}): await route.continue_()
         else: await route.abort()
 
     async def _assert_page(self):
@@ -220,6 +221,8 @@ class BrowserSession:
             if revision!=self.revision or self.page.url!=self.snapshot_url:
                 raise BrowserControlError("The page changed. Refresh the snapshot and approve again.")
             kind=action["action"]
+            if self.read_only and kind not in {"navigate","scroll","back","done"}:
+                raise BrowserControlError("Read-only browser action refused.")
             try:
                 if kind=="navigate":
                     if origin(action["url"]) not in self.origins:

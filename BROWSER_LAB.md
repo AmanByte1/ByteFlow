@@ -90,3 +90,5 @@ On PowerShell: `$env:BYTEFLOW_BROWSER_E2E="1"`. The E2E test starts a local HTTP
 fixture, opens an isolated Chromium instance, fills and clicks a test form,
 checks the changed page, and captures a PNG. Optionally choose
 `BYTEFLOW_BROWSER_CHANNEL=chrome` or `msedge` to test installed browsers.
+
+Browser tasks can now persist across restarts. See [Task Agent](TASK_AGENT.md) for the local, opt-in multi-step workflow.
