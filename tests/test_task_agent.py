@@ -131,6 +131,16 @@ class TestAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"],"verified")
         self.assertEqual(self.browser.perform.call_args.args[0],{"action":"navigate","url":"https://example.test/docs"})
 
+    async def test_structured_current_choice_not_stale_url(self):
+        i=self.store.create("Read",URL,"Found",True)["id"]
+        self.browser.open.return_value=snapshot(controls=[link()])
+        self.provider.supports_choice=True
+        self.provider.choose.side_effect=['{"choice":1}', '{"choice":1}']
+        self.browser.perform.side_effect=[snapshot("Docs",2,[link("https://example.test/answer","Answer")],url="https://example.test/docs"),snapshot("Found",3)]
+        row,_=await run_task(self.store,i,self.provider,self.browser,self.approve)
+        self.assertEqual(row["status"],"verified")
+        self.assertEqual(self.browser.perform.call_args_list[1].args[0]["url"],"https://example.test/answer")
+
     async def test_readonly_rejects_click(self):
         i=self.store.create("Read",URL,readonly=True)["id"]
         self.provider.generate.return_value='{"action":"click","ref":"e1"}'
