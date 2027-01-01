@@ -147,6 +147,31 @@ class AutomationModel:
         except (ValueError,TypeError,KeyError,IndexError,AttributeError):
             raise AutomationModelError("Model returned no usable text proposal.") from None
 
+    def dialogue(self,messages,system):
+        """Plain role-separated conversation; no tools or JSON mode."""
+        if not isinstance(system,str) or not isinstance(messages,list) or not messages:
+            raise AutomationModelError("Invalid conversation.")
+        if any(not isinstance(x,dict) or set(x)!={"role","content"} or x["role"] not in {"user","assistant"} or not isinstance(x["content"],str) for x in messages):
+            raise AutomationModelError("Invalid conversation turns.")
+        if len(json.dumps([system,messages],ensure_ascii=False).encode("utf-8"))>MAX_PROMPT:
+            raise AutomationModelError("Conversation exceeds its size limit.")
+        payload={"model":self.model,"messages":[{"role":"system","content":system},*messages],"stream":False}
+        try:
+            if self.protocol=="ollama":
+                payload["options"]={"num_predict":768,"temperature":0.5}
+                content=self._request("/api/chat",payload)["message"]["content"]
+            elif self.protocol=="anthropic":
+                payload.update({"system":system,"messages":messages,"max_tokens":768})
+                content="".join(x["text"] for x in self._request("/messages",payload)["content"] if x.get("type")=="text")
+            else:
+                payload["max_completion_tokens" if self.provider=="openai" else "max_tokens"]=768
+                content=self._request("/chat/completions",payload)["choices"][0]["message"]["content"]
+            if not isinstance(content,str) or not content.strip() or len(content)>6000:
+                raise ValueError
+            return content.replace(self._key,"[REDACTED]") if self._key else content
+        except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+            raise AutomationModelError("Model returned no usable dialogue.") from None
+
     def choose(self,prompt,schema):
         return self.generate(prompt,schema=schema)
 
