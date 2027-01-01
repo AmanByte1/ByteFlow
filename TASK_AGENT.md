@@ -115,3 +115,5 @@ Custom providers must implement a compatible Chat Completions API; arbitrary
 proprietary endpoints may need an additional adapter. The remote adapters were
 tested against deterministic HTTP fixtures, not paid production endpoints.
 No API keys are required to execute those tests.
+
+For local project/file research and reviewed report creation, see [Workspace Agent](WORKSPACE_AGENT.md).
