@@ -54,6 +54,7 @@ def cli():
       byteflow browse https://example.com      control Chromium from your terminal
       byteflow task --help                     create/resume persistent browser tasks
       byteflow workspace --help                research a local project and draft reports
+      byteflow schedule --help                 schedule local read-only web checks
       byteflow start --lan                    phone UI on trusted local Wi-Fi
       byteflow chat "hello"                    plain conversation
 
@@ -256,6 +257,95 @@ def task_run(task_id,provider,model,api_base,allow_remote_content,headless,chann
         if answer: click.echo("Model answer (requires review): "+answer)
     except (TaskError,AutomationModelError,ValueError,OSError) as exc:
         raise click.ClickException(str(exc)) from None
+
+
+@cli.group("schedule")
+def schedule():
+    """Manage bounded local read-only browser checks. No background service is installed."""
+    pass
+
+
+@schedule.command("create")
+@click.argument("url")
+@click.argument("goal")
+@click.option("--expect",required=True,help="Exact expected visible text.")
+@click.option("--model",required=True,help="An installed local Ollama model.")
+@click.option("--every",type=click.IntRange(300,604800),default=3600,show_default=True,help="Seconds between checks.")
+@click.option("--max-runs",type=click.IntRange(1,100),default=12,show_default=True)
+@click.option("--max-steps",type=click.IntRange(1,40),default=16,show_default=True)
+@click.option("--keep-checking",is_flag=True,help="Continue even after the expected text is observed.")
+@click.option("--db",type=click.Path(),default=None)
+def schedule_create(url,goal,expect,model,every,max_runs,max_steps,keep_checking,db):
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .task_schedules import ScheduleStore
+    from .browser_control import BrowserControlError
+    from .providers.automation_model import AutomationModelError
+    try:
+        row=ScheduleStore(TaskStore(db or DEFAULT_DB)).create(url,goal,expect,model,every,max_runs,max_steps,not keep_checking)
+        click.echo(json.dumps(row,ensure_ascii=False,indent=2))
+    except (TaskError,BrowserControlError,AutomationModelError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@schedule.command("list")
+@click.option("--db",type=click.Path(),default=None)
+def schedule_list(db):
+    import json
+    from .task_agent import TaskStore,DEFAULT_DB
+    from .task_schedules import ScheduleStore
+    click.echo(json.dumps(ScheduleStore(TaskStore(db or DEFAULT_DB)).list(),ensure_ascii=False,indent=2))
+
+
+@schedule.command("tick")
+@click.option("--channel",type=click.Choice(["chrome","msedge"]),default=None)
+@click.option("--db",type=click.Path(),default=None)
+def schedule_tick(channel,db):
+    """Run at most one due schedule now; suitable for a local OS scheduler."""
+    import asyncio,json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB,run_task
+    from .task_schedules import ScheduleStore,run_one_due,LazyLocalPlanner
+    from .browser_control import BrowserSession
+    tasks=TaskStore(db or DEFAULT_DB)
+    async def runner(row,tid):
+        brain=LazyLocalPlanner(row["model"])
+        browser=BrowserSession(headless=True,channel=channel,read_only=True)
+        await run_task(tasks,tid,brain,browser,lambda *_:False)
+    try:
+        result=asyncio.run(run_one_due(ScheduleStore(tasks),runner))
+        click.echo(json.dumps(result,ensure_ascii=False,indent=2) if result else "No due checks.")
+    except (TaskError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@schedule.command("pause")
+@click.argument("schedule_id")
+@click.option("--db",type=click.Path(),default=None)
+def schedule_pause(schedule_id,db):
+    _schedule_state(schedule_id,db,"pause")
+
+
+@schedule.command("resume")
+@click.argument("schedule_id")
+@click.option("--db",type=click.Path(),default=None)
+def schedule_resume(schedule_id,db):
+    _schedule_state(schedule_id,db,"resume")
+
+
+@schedule.command("recover")
+@click.argument("schedule_id")
+@click.option("--db",type=click.Path(),default=None)
+def schedule_recover(schedule_id,db):
+    """Recover only after confirming the previous process has stopped."""
+    if not click.confirm("Confirm the prior scheduler process has stopped?",default=False):return
+    _schedule_state(schedule_id,db,"recover")
+
+
+def _schedule_state(schedule_id,db,action):
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .task_schedules import ScheduleStore
+    try:click.echo(getattr(ScheduleStore(TaskStore(db or DEFAULT_DB)),action)(schedule_id)["status"])
+    except (TaskError,OSError) as exc:raise click.ClickException(str(exc)) from None
 
 
 @task.command("list")
