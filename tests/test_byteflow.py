@@ -1241,6 +1241,7 @@ def test_cli_companion_command_wires_conversation_mode_flag():
     from byteflow import cli as cli_module
     import byteflow.companion as companion_module
     import byteflow.providers.ollama_provider as ollama_provider_module
+    from byteflow.providers.automation_model import AutomationModel
 
     captured = {}
 
@@ -1253,10 +1254,12 @@ def test_cli_companion_command_wires_conversation_mode_flag():
 
     original_run_companion = companion_module.run_companion
     original_provider = ollama_provider_module.OllamaProvider
+    original_prepare = AutomationModel.prepare
     tkinter_was_present = "tkinter" in sys.modules
 
     companion_module.run_companion = fake_run_companion
     cli_module.OllamaProvider = FakeOllamaProvider
+    AutomationModel.prepare = lambda self:self
     sys.modules["tkinter"] = types.ModuleType("tkinter")
 
     try:
@@ -1269,6 +1272,7 @@ def test_cli_companion_command_wires_conversation_mode_flag():
         assert captured.get("conversation_mode") is True
         assert captured.get("voice_input") is False
         assert captured.get("voice_output") is False
+        assert captured.get("conversation_route") is not None
 
         # --voice and --conversation-mode should compose correctly together
         captured.clear()
@@ -1280,7 +1284,12 @@ def test_cli_companion_command_wires_conversation_mode_flag():
         assert captured.get("voice_input") is True
         assert captured.get("voice_output") is True
         assert captured.get("conversation_mode") is True
+        captured.clear()
+        result3=runner.invoke(cli_module.cli,["companion","--legacy-tools","--conversation-mode","--memory-path","none"])
+        assert result3.exit_code==0,result3.output
+        assert captured.get("conversation_route") is None
     finally:
+        AutomationModel.prepare=original_prepare
         companion_module.run_companion = original_run_companion
         cli_module.OllamaProvider = original_provider
         if not tkinter_was_present:
@@ -1689,8 +1698,8 @@ class _FakeHTTPResponse:
     just enough for web_search.search() to call .read() on it."""
     def __init__(self, data):
         self.data = data
-    def read(self):
-        return self.data
+    def read(self, size=-1):
+        return self.data if size < 0 else self.data[:size]
     def __enter__(self):
         return self
     def __exit__(self, *args):
@@ -1746,7 +1755,7 @@ def test_web_search_empty_query_returns_empty_list():
 
 
 def test_web_search_no_results_returns_empty_list():
-    original = _mock_urlopen(b"<html><body>nothing here</body></html>")
+    original = _mock_urlopen(b"<html><body><div class=\"result--no-result\">No results found</div></body></html>")
     try:
         results = web_search_module.search("asdkjaslkdjaslkdj")
         assert results == []
