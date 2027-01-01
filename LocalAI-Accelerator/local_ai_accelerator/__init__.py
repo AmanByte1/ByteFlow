@@ -26,61 +26,21 @@ Usage:
 __version__ = "2.0.0"
 __author__ = "LocalAI Community"
 
-# Core modules
-from .system_profiler import SystemProfiler
-from .model_manager import ModelManager
-from .resource_monitor import ResourceMonitor
-from .request_optimizer import RequestOptimizer
-from .accelerator import LocalAIAccelerator
+from .ollama_backend import OllamaBackend, BackendError
 
-# Advanced modules (vLLM, SGLang, TensorRT-LLM inspired)
-from .paged_attention import (
-    PagedAttentionConfig,
-    PagedAttentionOptimizer,
-    PagedAttentionScheduler,
-)
-from .continuous_batching import (
-    BatchConfig,
-    ContinuousBatcher,
-    DynamicBatchingScheduler,
-    TokenBasedScheduler,
-)
-from .multi_gpu_support import (
-    GPUDetector,
-    TensorParallelism,
-    PipelineParallelism,
-    HybridParallelism,
-    DistributedInferenceEngine,
-    ParallelismType,
-)
-from .kernel_optimization import (
-    KernelOptimizer,
-    AttentionOptimizer,
-    KernelFusionEngine,
-    OptimizationProfile,
-)
-from .advanced_accelerator import AdvancedLocalAIAccelerator
+# Legacy research modules are optional and loaded only when requested.
+from importlib import import_module
+_EXPORT_MODULES = {'SystemProfiler': 'system_profiler', 'ModelManager': 'model_manager', 'ResourceMonitor': 'resource_monitor', 'RequestOptimizer': 'request_optimizer', 'LocalAIAccelerator': 'accelerator', 'PagedAttentionConfig': 'paged_attention', 'PagedAttentionOptimizer': 'paged_attention', 'PagedAttentionScheduler': 'paged_attention', 'BatchConfig': 'continuous_batching', 'ContinuousBatcher': 'continuous_batching', 'DynamicBatchingScheduler': 'continuous_batching', 'TokenBasedScheduler': 'continuous_batching', 'GPUDetector': 'multi_gpu_support', 'TensorParallelism': 'multi_gpu_support', 'PipelineParallelism': 'multi_gpu_support', 'HybridParallelism': 'multi_gpu_support', 'DistributedInferenceEngine': 'multi_gpu_support', 'ParallelismType': 'multi_gpu_support', 'KernelOptimizer': 'kernel_optimization', 'AttentionOptimizer': 'kernel_optimization', 'KernelFusionEngine': 'kernel_optimization', 'OptimizationProfile': 'kernel_optimization', 'AdvancedLocalAIAccelerator': 'advanced_accelerator', 'FrameworkBridge': 'framework_bridges', 'FrameworkType': 'framework_bridges', 'FrameworkConfig': 'framework_bridges', 'vLLMBridge': 'framework_bridges', 'SGLangBridge': 'framework_bridges', 'TensorRTLLMBridge': 'framework_bridges', 'FrameworkBridgeFactory': 'framework_bridges', 'FrameworkComparator': 'framework_bridges', 'AcceleratedByteFlowInference': 'byteflow_integration', 'ByteFlowAcceleratorPipeline': 'byteflow_integration', 'ByteFlowConfig': 'byteflow_integration'}
 
-# Framework bridges (vLLM, SGLang, TensorRT-LLM integration)
-from .framework_bridges import (
-    FrameworkBridge,
-    FrameworkType,
-    FrameworkConfig,
-    vLLMBridge,
-    SGLangBridge,
-    TensorRTLLMBridge,
-    FrameworkBridgeFactory,
-    FrameworkComparator,
-)
-
-# ByteFlow integration
-from .byteflow_integration import (
-    AcceleratedByteFlowInference,
-    ByteFlowAcceleratorPipeline,
-    ByteFlowConfig,
-)
+def __getattr__(name):
+    if name in _EXPORT_MODULES:
+        value = getattr(import_module("." + _EXPORT_MODULES[name], __name__), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(name)
 
 __all__ = [
+    "OllamaBackend", "BackendError",
     # Core
     "SystemProfiler",
     "ModelManager",
