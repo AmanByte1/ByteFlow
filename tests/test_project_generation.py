@@ -135,3 +135,12 @@ def test_secret_brief_and_tampered_review_refused(tmp_path, fixture_model):
         generator.repair(scope, replace(review, approval_sha256="bad"), "Create site", "Fix it", selected_paths=["app.js"])
     assert len(calls) == before
     assert list(tmp_path.iterdir()) == []
+
+@pytest.mark.parametrize("path", ["styles.css", "app.js"])
+@pytest.mark.parametrize("markup", ["<!DOCTYPE html><html></html>", "  <HTML lang='en'>", "<!-- sample --><body>"])
+def test_wrong_asset_type_refused_before_review(tmp_path, fixture_model, path, markup):
+    model, _, state = fixture_model
+    state["sources"][path] = markup
+    with pytest.raises(ProjectGenerationError, match="standalone source"):
+        ProjectGenerator(model).propose(NewProject(tmp_path), "Offline task tracker")
+    assert not list(tmp_path.iterdir())

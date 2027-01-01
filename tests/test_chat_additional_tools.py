@@ -1,6 +1,7 @@
 """Single-chat gates for staged generation, local website QA, SQLite snapshot."""
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,7 +49,7 @@ class TestAdditionalChatTools(unittest.TestCase):
         self.assertEqual((folder/"index.html").read_text(),"<!doctype html><p>Example</p>")
     def test_db_read_only_actual_sqlite_no_model(self):
         path=self.root/"inventory.sqlite"
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE products (name TEXT, price INTEGER)")
             db.execute("INSERT INTO products VALUES ('Pencil',3)")
         before=path.read_bytes()

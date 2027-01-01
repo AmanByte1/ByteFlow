@@ -194,3 +194,17 @@ class Catalog:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_regular_file_included_and_hardlinks_excluded(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "normal.py").write_text("def normal(): pass")
+    original = tmp_path / "outside.py"
+    original.write_text("def outside(): pass")
+    try:
+        os.link(original, root / "alias.py")
+    except OSError:
+        raise unittest.SkipTest("Hard links unavailable")
+    paths = [item.path for item in build_repository_map(root, "normal").files]
+    assert paths == ["normal.py"]

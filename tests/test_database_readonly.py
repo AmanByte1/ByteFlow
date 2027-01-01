@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
@@ -12,7 +13,7 @@ class TestDatabaseReadonly(TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "inventory.sqlite"
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE products(id INTEGER, name TEXT, price REAL, password TEXT, data BLOB)")
             db.executemany("INSERT INTO products VALUES(?,?,?,?,?)",
                            [(i, "name " + str(i), i / 2, "hidden", b"binary") for i in range(150)])
