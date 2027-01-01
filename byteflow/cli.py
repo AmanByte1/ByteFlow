@@ -52,6 +52,7 @@ def cli():
       byteflow start                          launch laptop chat UI and core
       byteflow start --browser                opt-in browser lab with manual approvals
       byteflow browse https://example.com      control Chromium from your terminal
+      byteflow task --help                     create/resume persistent browser tasks
       byteflow start --lan                    phone UI on trusted local Wi-Fi
       byteflow chat "hello"                    plain conversation
 
@@ -194,6 +195,103 @@ def browse(url, goal, model, headless, channel, allow_origin):
         asyncio.run(session())
     except (BrowserControlError,OllamaProviderError,ValueError,OSError) as exc:
         raise click.ClickException(str(exc)) from None
+
+
+@cli.group()
+def task():
+    """Create, run, resume and inspect persistent local browser tasks."""
+
+
+@task.command("create")
+@click.argument("url")
+@click.argument("goal")
+@click.option("--expect", default=None, help="Exact visible page text to verify.")
+@click.option("--read-only", is_flag=True, help="Only observed same-origin links, back and scroll; GET/HEAD network requests only.")
+@click.option("--max-steps", type=click.IntRange(1,40), default=16, show_default=True)
+@click.option("--db", type=click.Path(), default=None, help="Task database path.")
+def task_create(url,goal,expect,read_only,max_steps,db):
+    """Save a task. Do not include secrets in goal or expected text."""
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .browser_control import BrowserControlError
+    try:
+        result=TaskStore(db or DEFAULT_DB).create(goal,url,expect,read_only,max_steps)
+        click.echo(json.dumps(result,ensure_ascii=False,indent=2))
+    except (TaskError,BrowserControlError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@task.command("run")
+@click.argument("task_id")
+@click.option("--provider", type=click.Choice(["ollama","openai","nvidia","gemini","anthropic","compatible"]),default="ollama",show_default=True)
+@click.option("--model",default=None)
+@click.option("--api-base",default=None,help="Custom compatible API base URL; never put a key here.")
+@click.option("--allow-remote-content",is_flag=True,help="Explicitly send the task goal and public-page text to the selected API.")
+@click.option("--headless",is_flag=True)
+@click.option("--channel",type=click.Choice(["chrome","msedge"]),default=None)
+@click.option("--db",type=click.Path(),default=None)
+def task_run(task_id,provider,model,api_base,allow_remote_content,headless,channel,db):
+    """Start or resume, with a fresh browser context and no replay."""
+    import asyncio,json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB,run_task,public_task_url
+    from .browser_control import BrowserSession
+    from .providers.automation_model import AutomationModel,AutomationModelError
+    try:
+        store=TaskStore(db or DEFAULT_DB)
+        info=store.get(task_id)
+        if provider!="ollama" and not info["readonly"]:
+            raise TaskError("Remote automation is restricted to explicitly read-only public browsing tasks.")
+        if provider!="ollama" and not public_task_url(info["url"]):
+            raise TaskError("Remote models cannot receive explicit private-network or local test site content.")
+        if provider!="ollama" and not allow_remote_content:
+            raise TaskError("Remote models receive public-page text and your goal. Pass --allow-remote-content only if you consent.")
+        brain=AutomationModel(provider,model,base_url=api_base,allow_remote=allow_remote_content).prepare()
+        browser=BrowserSession(headless=headless,channel=channel,read_only=bool(info["readonly"]))
+        def approve(action,snapshot):
+            click.echo("Current page: "+snapshot["url"])
+            return click.confirm("Approve this exact step?",default=False)
+        state,answer=asyncio.run(run_task(store,task_id,brain,browser,approve,click.echo))
+        click.echo(json.dumps(state,ensure_ascii=False,indent=2))
+        if answer: click.echo("Model answer (requires review): "+answer)
+    except (TaskError,AutomationModelError,ValueError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@task.command("list")
+@click.option("--db",type=click.Path(),default=None)
+def task_list(db):
+    import json
+    from .task_agent import TaskStore,DEFAULT_DB
+    click.echo(json.dumps(TaskStore(db or DEFAULT_DB).list(),ensure_ascii=False,indent=2))
+
+
+@task.command("show")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_show(task_id,db):
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    try: click.echo(json.dumps(TaskStore(db or DEFAULT_DB).get(task_id),ensure_ascii=False,indent=2))
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@task.command("recover")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_recover(task_id,db):
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    if not click.confirm("Confirm previous process stopped and its last action was checked?",default=False): return
+    try: click.echo(TaskStore(db or DEFAULT_DB).recover(task_id)["note"])
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@task.command("cancel")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_cancel(task_id,db):
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    try: click.echo(TaskStore(db or DEFAULT_DB).cancel(task_id)["status"])
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
 
 
 @cli.command()
