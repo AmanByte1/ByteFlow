@@ -225,6 +225,28 @@ async def profile():
         return {"facts": []}
 
 
+# Browser Lab: local-only even if other ByteFlow features are available over LAN.
+@app.get("/browser",response_class=HTMLResponse)
+async def browser_lab(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return HTMLResponse("Browser Lab is only available on the local computer.",status_code=403)
+    return HTMLResponse((STATIC/"browser.html").read_text(encoding="utf-8"))
+
+@app.get("/api/browser/status")
+async def browser_status_proxy(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return JSONResponse({"ok":False,"error":"Browser Lab is local-only."},403)
+    return await _get("/browser/status")
+
+@app.post("/api/browser/{operation}")
+async def browser_proxy(operation: str,request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return JSONResponse({"ok":False,"error":"Browser Lab is local-only."},403)
+    if operation not in {"open","snapshot","screenshot","propose","action","close"}:
+        return JSONResponse({"ok":False,"error":"Unknown browser operation."},404)
+    return await _post("/browser/"+operation,await request.json())
+
+
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
@@ -276,12 +298,14 @@ def print_qr(url: str):
 
 
 def start_server(host="0.0.0.0", port=7860, core_url="http://localhost:7861",
-                 open_browser=False, with_core=False, model=None, provider="ollama"):
+                 open_browser=False, with_core=False, model=None, provider="ollama", enable_browser=False):
     global CORE_URL, _access_token
     from urllib.parse import urlsplit
     target = urlsplit(core_url)
     if target.scheme != "http" or target.hostname not in _loopback_host or target.username or target.password or target.query or target.fragment or target.path not in {"", "/"}:
         raise ValueError("Core URL must be a local HTTP origin.")
+    if enable_browser and (host not in _loopback_host or provider != "ollama"):
+        raise ValueError("Browser Lab is local-only and requires Ollama.")
     CORE_URL = core_url.rstrip("/")
     if host not in _loopback_host and not _access_token:
         _access_token = secrets.token_urlsafe(24)
@@ -313,7 +337,7 @@ def start_server(host="0.0.0.0", port=7860, core_url="http://localhost:7861",
                     raise RuntimeError(f"Core port {core_port} is already in use. Choose another --core-port.")
             child = subprocess.Popen(
                 [sys.executable, "-m", "byteflow.api_server", "--port", str(core_port),
-                 "--provider", provider] + (["--model", model] if model else []),
+                 "--provider", provider] + (["--model", model] if model else []) + (["--browser"] if enable_browser else []),
             )
             deadline = time.monotonic() + 20
             with httpx.Client(trust_env=False, timeout=1) as client:
