@@ -55,6 +55,7 @@ def model_id(value):
     return value
 
 class AutomationModel:
+    supports_choice=True
     def __init__(self, provider="ollama",model=None,*,base_url=None,allow_remote=False,transport=None,timeout=90):
         if provider not in PROVIDERS: raise AutomationModelError("Unknown automation provider.")
         if not 1<=timeout<=300: raise AutomationModelError("Invalid model timeout.")
@@ -121,13 +122,13 @@ class AutomationModel:
         self.model=matched
         return self
 
-    def generate(self,prompt):
+    def generate(self,prompt,*,schema=None):
         if not isinstance(prompt,str) or not prompt.strip() or len(prompt.encode("utf-8"))>MAX_PROMPT:
             raise AutomationModelError("Planner prompt is empty or exceeds its size limit.")
         payload={"model":self.model,"messages":[{"role":"user","content":prompt}],"stream":False}
         try:
             if self.protocol=="ollama":
-                payload.update({"format":"json","options":{"num_predict":256,"temperature":0}})
+                payload.update({"format":schema or "json","options":{"num_predict":256,"temperature":0}})
                 result=self._request("/api/chat",payload)
                 content=result["message"]["content"]
             elif self.protocol=="anthropic":
@@ -145,6 +146,9 @@ class AutomationModel:
             return content.replace(self._key,"[REDACTED]") if self._key else content
         except (ValueError,TypeError,KeyError,IndexError,AttributeError):
             raise AutomationModelError("Model returned no usable text proposal.") from None
+
+    def choose(self,prompt,schema):
+        return self.generate(prompt,schema=schema)
 
     def __repr__(self):
         return f"AutomationModel(provider={self.provider!r},model={self.model!r})"
