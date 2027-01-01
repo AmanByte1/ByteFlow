@@ -1,3 +1,5 @@
+> **Current review:** Earlier benchmark and automatic GPU-acceleration claims below are unverified research notes, not measured results. Actual supported transport is local Ollama; set BYTEFLOW_OLLAMA_MODEL to an installed model and run the companion script. Website extraction requires pasted source text, and model assessments are not independent fact verification.
+
 # LocalAI Accelerator 🚀
 
 **Optimize local AI model inference with intelligent CPU/GPU management**
