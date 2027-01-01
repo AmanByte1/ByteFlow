@@ -898,6 +898,74 @@ def test_companion_speech_friendly_summarizes_code_instead_of_reading_it():
     assert "--- stdout ---" not in speech  # raw section markers shouldn't be read aloud
 
 
+def test_companion_structured_code_output_marker_is_not_spoken():
+    from byteflow.sandbox import ExecutionResult
+    code = 'print("Output: do not read this source")'
+    result = {"code": code, "executed": True,
+              "result": ExecutionResult("42", "", 0)}
+    reply = CompanionController._format_result(result)
+    assert code in reply
+    spoken = CompanionController.speech_friendly(reply)
+    assert "42" in spoken
+    assert "do not read this source" not in spoken
+    assert "print(" not in spoken
+
+
+def test_companion_failed_execution_is_not_described_as_success():
+    from byteflow.sandbox import ExecutionResult
+    result = {"code": "raise ValueError('private source')", "executed": True,
+              "result": ExecutionResult("", "traceback private source", 1)}
+    reply = CompanionController._format_result(result)
+    assert "traceback private source" in reply
+    spoken = CompanionController.speech_friendly(reply)
+    assert "failed" in spoken
+    assert "private source" not in spoken
+
+
+def test_companion_timeout_is_reported_without_raw_trace():
+    from byteflow.sandbox import ExecutionResult
+    result = {"code": "while True: pass", "executed": True,
+              "result": ExecutionResult("", "private timeout trace", -1, timed_out=True)}
+    reply = CompanionController._format_result(result)
+    spoken = CompanionController.speech_friendly(reply)
+    assert "timed out" in spoken
+    assert "private timeout trace" not in spoken
+
+
+def test_companion_output_speech_is_bounded():
+    from byteflow.sandbox import ExecutionResult
+    result = {"code": "print('x')", "executed": True,
+              "result": ExecutionResult("A" * 1000, "", 0)}
+    spoken = CompanionController.speech_friendly(CompanionController._format_result(result))
+    assert len(spoken) < 300
+    assert "See the output panel" in spoken
+
+
+def test_companion_empty_output_is_explained():
+    from byteflow.sandbox import ExecutionResult
+    result = {"code": "pass", "executed": True,
+              "result": ExecutionResult("", "", 0)}
+    spoken = CompanionController.speech_friendly(CompanionController._format_result(result))
+    assert "no output" in spoken.lower()
+
+
+def test_companion_worker_preserves_structured_tts_summary():
+    from byteflow.sandbox import ExecutionResult
+
+    class FakeAgent:
+        def run(self, message):
+            return {"code": 'print("Output: hidden source")', "executed": True,
+                    "result": ExecutionResult("42", "", 0)}
+
+    controller = CompanionController(FakeAgent())
+    controller.send("run a small example")
+    reply = controller.replies.get(timeout=5)
+    assert isinstance(reply, str)
+    assert "hidden source" in reply
+    spoken = controller.speech_friendly(reply)
+    assert "42" in spoken and "hidden source" not in spoken
+
+
 def test_companion_speech_friendly_code_without_execution():
     code_reply = "Here's the code:\n\nprint(42)"
     speech = CompanionController.speech_friendly(code_reply)
@@ -914,7 +982,6 @@ def test_companion_uses_real_tools_not_just_chat():
     # Regression test: the companion must route through agent.run() so
     # registered tools (math, desktop helpers, etc.) actually get used,
     # not just plain chat() - this was a real gap found and fixed.
-    import time
 
     class PlannerProvider:
         def generate(self, prompt):
@@ -927,12 +994,9 @@ def test_companion_uses_real_tools_not_just_chat():
     controller = CompanionController(agent)
 
     controller.send("add 4 and 5")
-    reply = None
-    for _ in range(50):
-        reply = controller.poll_reply()
-        if reply is not None:
-            break
-        time.sleep(0.02)
+    # Cold classifier initialization can exceed the old one-second polling
+    # window. Wait on the actual worker queue with a finite deadline.
+    reply = controller.replies.get(timeout=10)
 
     assert "9" in reply  # the REAL computed result, not an LLM guess
 
@@ -1539,16 +1603,14 @@ def test_agent_recalled_context_without_documents_has_no_document_section():
 
 
 # -----------------------------
-# COMPANION FACE DRAWING (no display needed - fake canvas)
+# COMPANION HOLOGRAPHIC ORB (no display needed - fake canvas)
 # -----------------------------
 
 class _FakeCanvas:
     """
     Minimal stand-in for tkinter.Canvas - just enough surface area
-    (create_oval/create_rectangle/create_line/itemconfig) to exercise
-    _build_face()'s real drawing logic and the eye helper functions
-    without needing an actual display, which this test environment
-    doesn't have.
+    sufficient for draw_orb's real drawing logic without needing an actual display.
+    The retired two-eye face was replaced by the orb in commit 3ad4de3.
     """
     def __init__(self):
         self._next_id = 1
@@ -1569,55 +1631,53 @@ class _FakeCanvas:
     def create_line(self, *args, **kwargs):
         return self._new("line", kwargs)
 
+    def create_arc(self, *args, **kwargs):
+        return self._new("arc", kwargs)
+
     def itemconfig(self, item_id, **kwargs):
         self.items[item_id][1].update(kwargs)
 
 
-def test_build_face_returns_expected_structure():
-    from byteflow.companion import _build_face
+def test_draw_orb_returns_expected_idle_structure():
+    from byteflow.companion import draw_orb, C
     canvas = _FakeCanvas()
-    head, left_eye, right_eye, antenna_items = _build_face(canvas, size=140)
+    items = draw_orb(canvas, 50, 50, 20, C["idle"], 0.25, "idle")
 
-    assert isinstance(head, int)
-    assert left_eye is right_eye  # single shared dict covering BOTH eyes by design
-    base_keys = {
-        "glow_outer", "glow_inner", "ring", "iris_outer", "iris_inner",
-        "core", "spark", "spark_small", "iris",
-    }
-    expected_keys = {f"l_{k}" for k in base_keys} | {f"r_{k}" for k in base_keys}
-    assert set(left_eye.keys()) == expected_keys
-    assert len(antenna_items) == 2
+    assert len(items) == 25  # glow, orbit particles, body, pulse, core, glints
+    assert len(set(items)) == len(items)
+    assert set(items) == set(canvas.items)
+    assert all(kind == "oval" for kind, _ in canvas.items.values())
+    assert any(spec["fill"] == "#ffffff" for _, spec in canvas.items.values())
+    assert any(spec["fill"] == C["idle"] for _, spec in canvas.items.values())
 
 
-def test_set_eyes_color_updates_iris_and_ring():
-    from byteflow.companion import _build_face, _set_eyes_color
+def test_draw_orb_state_colors_and_thinking_arc():
+    from byteflow.companion import draw_orb, C
     canvas = _FakeCanvas()
-    head, left_eye, right_eye, _ = _build_face(canvas, size=140)
+    items = draw_orb(canvas, 50, 50, 20, C["think"], 0.25, "think")
+    arcs = [spec for kind, spec in canvas.items.values() if kind == "arc"]
+    assert len(items) == 25
+    assert len(arcs) == 1
+    assert arcs[0]["outline"] == C["think"]
+    assert arcs[0]["extent"] == 100
+    assert all(kind != "rectangle" for kind, _ in canvas.items.values())
 
-    _set_eyes_color(canvas, left_eye, right_eye, "#ebcb8b")
-    for prefix in ("l_", "r_"):
-        assert canvas.items[left_eye[f"{prefix}iris_outer"]][1]["fill"] == "#ebcb8b"
-        assert canvas.items[left_eye[f"{prefix}ring"]][1]["fill"] == "#ebcb8b"
 
-
-def test_set_eyes_visible_toggles_only_inner_layers():
-    from byteflow.companion import _build_face, _set_eyes_visible
-    canvas = _FakeCanvas()
-    head, left_eye, right_eye, _ = _build_face(canvas, size=140)
-
-    _set_eyes_visible(canvas, left_eye, right_eye, False)
-    for prefix in ("l_", "r_"):
-        for key in ("iris_outer", "iris_inner", "core", "spark", "spark_small"):
-            assert canvas.items[left_eye[f"{prefix}{key}"]][1]["state"] == "hidden"
-        # the outer glow/ring should be untouched by blinking, so the eye
-        # socket stays visible while only the inner iris/pupil appears to close
-        assert "state" not in canvas.items[left_eye[f"{prefix}ring"]][1]
-        assert "state" not in canvas.items[left_eye[f"{prefix}glow_outer"]][1]
-
-    _set_eyes_visible(canvas, left_eye, right_eye, True)
-    for prefix in ("l_", "r_"):
-        for key in ("iris_outer", "iris_inner", "core", "spark", "spark_small"):
-            assert canvas.items[left_eye[f"{prefix}{key}"]][1]["state"] == "normal"
+def test_draw_orb_listening_bars_and_alert_ring():
+    from byteflow.companion import draw_orb, C
+    listen = _FakeCanvas()
+    items = draw_orb(listen, 50, 50, 20, C["listen"], 0.25, "listen")
+    bars = [spec for kind, spec in listen.items.values() if kind == "rectangle"]
+    assert len(items) == 29
+    assert len(bars) == 5
+    assert all(spec["fill"] == C["listen"] for spec in bars)
+    alert = _FakeCanvas()
+    items = draw_orb(alert, 50, 50, 20, C["alert"], 0.25, "alert")
+    rings = [spec for kind, spec in alert.items.values()
+             if kind == "oval" and spec.get("outline") == C["rose"]]
+    assert len(items) == 25
+    assert len(rings) == 1
+    assert rings[0]["width"] == 2
 
 
 # -----------------------------

@@ -1,7 +1,10 @@
 import os
 import click
 from .agent import Agent, DEFAULT_PERSONALITY
-from .providers.ollama_provider import OllamaProvider
+from . import __version__
+from .providers.ollama_provider import OllamaProvider, OllamaProviderError
+from .providers.factory import create_provider
+from .providers.nvidia_provider import NVIDIAProviderError
 from .builtin_tools import register_builtin_tools
 from .desktop_tools import register_desktop_tools, launch, list_shortcuts
 
@@ -37,13 +40,24 @@ def _load_extensions(agent, skip_default=False, extra_paths=None):
     return reports
 
 
-@click.group()
+@click.group(no_args_is_help=True)
+@click.version_option(version=__version__, prog_name="ByteFlow")
 def cli():
     """
-    ByteFlow - a lightweight, fully offline AI agent framework powered by Ollama.
+    ByteFlow - a local-first AI agent framework powered by Ollama, with optional NVIDIA API access.
 
     \b
-    Common commands:
+    Start here:
+      byteflow doctor                         check local setup without inference
+      byteflow start                          launch laptop chat UI and core
+      byteflow start --browser                opt-in browser lab with manual approvals
+      byteflow browse https://example.com      control Chromium from your terminal
+      byteflow task --help                     create/resume persistent browser tasks
+      byteflow workspace --help                research a local project and draft reports
+      byteflow start --lan                    phone UI on trusted local Wi-Fi
+      byteflow chat "hello"                    plain conversation
+
+    Advanced commands:
       byteflow run "add 10 and 20"              tools + chat fallback
       byteflow code "write a prime checker"     generate & run Python
       byteflow chat "explain recursion"         plain conversation
@@ -62,9 +76,270 @@ def cli():
     pass
 
 
+def _select_provider(provider, model):
+    try:
+        return create_provider(provider, model)
+    except (NVIDIAProviderError, ImportError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+def _remote_settings(provider, memory_path, no_learn=False):
+    if provider == "nvidia":
+        # Existing local memory/profile may contain private information.
+        # The cloud mode operates on a fresh ephemeral conversation instead.
+        return False, True
+    return memory_path, no_learn
+
+
+def _show_setup(report):
+    for c in report["checks"]:
+        click.echo(f"[{'OK' if c['ok'] else 'FIX'}] {c['name']}: {c['detail']}")
+    click.echo("Ready." if report["ok"] else "Setup needs attention.")
+
+
+@cli.command()
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None)
+@click.option("--ui", is_flag=True, help="Also check phone/web interface dependencies.")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+def doctor(provider, model, ui, as_json):
+    """Check configuration without downloading models or sending prompts."""
+    from .diagnostics import check_setup
+    report = check_setup(provider, model, ui)
+    if as_json:
+        import json
+        click.echo(json.dumps(report))
+    else:
+        _show_setup(report)
+    if not report["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command()
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None)
+@click.option("--lan", is_flag=True, help="Allow phone access on trusted private Wi-Fi (password required).")
+@click.option("--port", type=click.IntRange(1, 65535), default=7860, show_default=True)
+@click.option("--core-port", type=click.IntRange(1, 65535), default=7861, show_default=True)
+@click.option("--open", "open_browser", is_flag=True, help="Open your laptop browser.")
+@click.option("--browser", "enable_browser", is_flag=True, help="Enable the local-only Chromium browser lab.")
+def start(provider, model, lan, port, core_port, open_browser, enable_browser):
+    """Launch the core and web UI together; Ctrl+C stops both."""
+    from .diagnostics import check_setup
+    if enable_browser and (lan or provider != "ollama"):
+        raise click.ClickException("Browser Lab requires local Ollama and loopback UI; omit --lan and --provider nvidia.")
+    if port == core_port:
+        raise click.ClickException("The frontend and core need different ports.")
+    report = check_setup(provider, model, ui=True)
+    if not report["ok"]:
+        _show_setup(report)
+        raise click.ClickException("Fix these setup checks, then run byteflow start again.")
+    from byteflow_frontend.server import start_server
+    try:
+        start_server(host="0.0.0.0" if lan else "127.0.0.1", port=port,
+                     core_url=f"http://127.0.0.1:{core_port}", open_browser=open_browser,
+                     with_core=True, model=model, provider=provider, enable_browser=enable_browser)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@cli.command()
+@click.argument("url")
+@click.option("--goal", default=None, help="Ask local Ollama to propose one next step at a time.")
+@click.option("--model", default=None, help="Local Ollama model for proposals.")
+@click.option("--headless", is_flag=True, help="Run without a visible browser window.")
+@click.option("--channel", type=click.Choice(["chrome", "msedge"]), default=None)
+@click.option("--allow-origin", multiple=True, help="Additional exact HTTP(S) origin, for example a CDN.")
+def browse(url, goal, model, headless, channel, allow_origin):
+    """Open an isolated browser and review every AI/manual action."""
+    import asyncio, json
+    from .browser_control import BrowserSession, BrowserControlError, local_planner
+    from .diagnostics import probe_ollama_models
+    async def session():
+        browser=BrowserSession(headless=headless,channel=channel)
+        try:
+            state=await browser.open(url,allow_origin)
+            provider=None
+            if goal:
+                # Verify the model endpoint is local before transmitting page text.
+                probe_ollama_models()
+                provider=_select_provider("ollama",model)
+            for _ in range(100):
+                click.echo(json.dumps(state,ensure_ascii=False,indent=2))
+                if goal:
+                    try:
+                        proposed=await asyncio.to_thread(local_planner,provider,goal,state)
+                    except BrowserControlError as exc:
+                        click.echo(str(exc)); proposed=None
+                    if proposed:
+                        click.echo("Proposed: "+json.dumps(proposed,ensure_ascii=False))
+                        if click.confirm("Approve this exact step?",default=False):
+                            state=await browser.perform(proposed,state["revision"])
+                            if state.get("done"): click.echo(state["answer"]); return
+                            continue
+                command=click.prompt('Action JSON, "snapshot", or "quit"',default="quit")
+                if command=="quit": return
+                if command=="snapshot": state=await browser.snapshot(); continue
+                try:
+                    raw=json.loads(command)
+                    from .browser_control import validate_action
+                    action=validate_action(raw)
+                    click.echo("Proposed: "+json.dumps(action,ensure_ascii=False))
+                    if click.confirm("Approve this exact step?",default=False):
+                        state=await browser.perform(action,state["revision"])
+                        if state.get("done"): click.echo(state["answer"]); return
+                except (ValueError,BrowserControlError) as exc:
+                    click.echo(f"Not executed: {exc}")
+        finally:
+            await browser.close()
+    try:
+        asyncio.run(session())
+    except (BrowserControlError,OllamaProviderError,ValueError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@cli.group()
+def task():
+    """Create, run, resume and inspect persistent local browser tasks."""
+
+
+@task.command("create")
+@click.argument("url")
+@click.argument("goal")
+@click.option("--expect", default=None, help="Exact visible page text to verify.")
+@click.option("--read-only", is_flag=True, help="Only observed same-origin links, back and scroll; GET/HEAD network requests only.")
+@click.option("--max-steps", type=click.IntRange(1,40), default=16, show_default=True)
+@click.option("--db", type=click.Path(), default=None, help="Task database path.")
+def task_create(url,goal,expect,read_only,max_steps,db):
+    """Save a task. Do not include secrets in goal or expected text."""
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .browser_control import BrowserControlError
+    try:
+        result=TaskStore(db or DEFAULT_DB).create(goal,url,expect,read_only,max_steps)
+        click.echo(json.dumps(result,ensure_ascii=False,indent=2))
+    except (TaskError,BrowserControlError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@task.command("run")
+@click.argument("task_id")
+@click.option("--provider", type=click.Choice(["ollama","openai","nvidia","gemini","anthropic","compatible"]),default="ollama",show_default=True)
+@click.option("--model",default=None)
+@click.option("--api-base",default=None,help="Custom compatible API base URL; never put a key here.")
+@click.option("--allow-remote-content",is_flag=True,help="Explicitly send the task goal and public-page text to the selected API.")
+@click.option("--headless",is_flag=True)
+@click.option("--channel",type=click.Choice(["chrome","msedge"]),default=None)
+@click.option("--db",type=click.Path(),default=None)
+def task_run(task_id,provider,model,api_base,allow_remote_content,headless,channel,db):
+    """Start or resume, with a fresh browser context and no replay."""
+    import asyncio,json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB,run_task,public_task_url
+    from .browser_control import BrowserSession
+    from .providers.automation_model import AutomationModel,AutomationModelError
+    try:
+        store=TaskStore(db or DEFAULT_DB)
+        info=store.get(task_id)
+        if provider!="ollama" and not info["readonly"]:
+            raise TaskError("Remote automation is restricted to explicitly read-only public browsing tasks.")
+        if provider!="ollama" and not public_task_url(info["url"]):
+            raise TaskError("Remote models cannot receive explicit private-network or local test site content.")
+        if provider!="ollama" and not allow_remote_content:
+            raise TaskError("Remote models receive public-page text and your goal. Pass --allow-remote-content only if you consent.")
+        brain=AutomationModel(provider,model,base_url=api_base,allow_remote=allow_remote_content).prepare()
+        browser=BrowserSession(headless=headless,channel=channel,read_only=bool(info["readonly"]))
+        def approve(action,snapshot):
+            click.echo("Current page: "+snapshot["url"])
+            return click.confirm("Approve this exact step?",default=False)
+        state,answer=asyncio.run(run_task(store,task_id,brain,browser,approve,click.echo))
+        click.echo(json.dumps(state,ensure_ascii=False,indent=2))
+        if answer: click.echo("Model answer (requires review): "+answer)
+    except (TaskError,AutomationModelError,ValueError,OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+
+@task.command("list")
+@click.option("--db",type=click.Path(),default=None)
+def task_list(db):
+    import json
+    from .task_agent import TaskStore,DEFAULT_DB
+    click.echo(json.dumps(TaskStore(db or DEFAULT_DB).list(),ensure_ascii=False,indent=2))
+
+
+@task.command("show")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_show(task_id,db):
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    try: click.echo(json.dumps(TaskStore(db or DEFAULT_DB).get(task_id),ensure_ascii=False,indent=2))
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@task.command("recover")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_recover(task_id,db):
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    if not click.confirm("Confirm previous process stopped and its last action was checked?",default=False): return
+    try: click.echo(TaskStore(db or DEFAULT_DB).recover(task_id)["note"])
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@task.command("cancel")
+@click.argument("task_id")
+@click.option("--db",type=click.Path(),default=None)
+def task_cancel(task_id,db):
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    try: click.echo(TaskStore(db or DEFAULT_DB).cancel(task_id)["status"])
+    except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@cli.group()
+def workspace():
+    """Local-only project research and reviewed draft automation."""
+
+
+@workspace.command("create")
+@click.argument("root",type=click.Path(exists=True,file_okay=False))
+@click.argument("goal")
+@click.option("--output",required=True,help="New .md or .txt path relative to the chosen folder.")
+@click.option("--max-steps",type=click.IntRange(1,40),default=16)
+@click.option("--db",type=click.Path(),default=None)
+def workspace_create(root,goal,output,max_steps,db):
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .workspace_tools import WorkspaceError
+    try:click.echo(json.dumps(TaskStore(db or DEFAULT_DB).create_workspace(goal,root,output,max_steps),indent=2))
+    except (TaskError,WorkspaceError,OSError) as exc:raise click.ClickException(str(exc)) from None
+
+
+@workspace.command("run")
+@click.argument("task_id")
+@click.option("--model",default=None)
+@click.option("--db",type=click.Path(),default=None)
+def workspace_run(task_id,model,db):
+    import asyncio,json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .workspace_agent import run_workspace
+    from .providers.automation_model import AutomationModel,AutomationModelError
+    try:
+        store=TaskStore(db or DEFAULT_DB)
+        provider=AutomationModel("ollama",model).prepare()
+        def confirm(proposal,scope):
+            click.echo("Draft destination: "+str(scope.output))
+            click.echo(proposal["text"])
+            return click.confirm("Create this exact new draft?",default=False)
+        state,answer=asyncio.run(run_workspace(store,task_id,provider,confirm,click.echo))
+        click.echo(json.dumps(state,indent=2))
+        if answer:click.echo("Model answer (requires review): "+answer)
+    except (TaskError,AutomationModelError,OSError) as exc:raise click.ClickException(str(exc)) from None
+
+
 @cli.command()
 @click.argument("request")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -72,8 +347,8 @@ def cli():
 )
 @click.option(
     "--execute/--no-execute",
-    default=True,
-    help="Run the generated code in a sandboxed subprocess and show its output (default: on).",
+    default=None,
+    help="Run generated code (local Ollama only); defaults on for Ollama.",
 )
 @click.option("--timeout", default=10, help="Execution timeout in seconds.")
 @click.option(
@@ -81,15 +356,21 @@ def cli():
     is_flag=True,
     help="Don't extract durable facts from this exchange into the profile.",
 )
-def code(request, model, memory_path, execute, timeout, no_learn):
+def code(request, model, provider, memory_path, execute, timeout, no_learn):
     """Coding mode: generate (and by default run) Python code for a request."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path, learn=not no_learn)
+    memory_path, no_learn = _remote_settings(provider, memory_path, no_learn)
+    if provider == "nvidia" and execute:
+        raise click.ClickException("Execution of NVIDIA-generated code is disabled; use local Ollama.")
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
 
-    result = agent.code(request, execute=execute, timeout=timeout)
+    try:
+        result = agent.code(request, execute=(provider == "ollama" if execute is None else execute), timeout=timeout)
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
+        raise click.ClickException(str(exc)) from None
 
     click.echo("=== CODE ===")
     click.echo(result["code"])
@@ -105,7 +386,8 @@ def code(request, model, memory_path, execute, timeout, no_learn):
 
 @cli.command()
 @click.argument("prompt")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -134,21 +416,27 @@ def code(request, model, memory_path, execute, timeout, no_learn):
          "byteflow/extensions/ (e.g. a sibling project like DataLab). "
          "Repeatable: --extension-path X --extension-path Y",
 )
-def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_extensions, extension_path):
+def run(prompt, model, provider, memory_path, no_builtin_tools, enable_desktop_tools, no_extensions, extension_path):
     """Run the ByteFlow agent (planner + tools, falls back to chat)."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path)
+    memory_path, no_learn = _remote_settings(provider, memory_path)
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
     if not no_builtin_tools:
         register_builtin_tools(agent)
+    if provider == "nvidia" and (enable_desktop_tools or extension_path):
+        raise click.ClickException("Desktop tools and external extensions require local Ollama.")
     if enable_desktop_tools:
         register_desktop_tools(agent)
-    if not no_extensions or extension_path:
+    if provider == "ollama" and (not no_extensions or extension_path):
         _load_extensions(agent, skip_default=no_extensions, extra_paths=extension_path)
 
-    result = agent.run(prompt)
+    try:
+        result = agent.run(prompt) if provider == "ollama" else agent.chat(prompt)
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
+        raise click.ClickException(str(exc)) from None
 
     if isinstance(result, dict) and "code" in result:
         # run() routed this to code mode
@@ -168,7 +456,8 @@ def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_e
 
 @cli.command()
 @click.argument("message")
-@click.option("--model", default="llama3", help="Ollama model name to use.")
+@click.option("--provider", type=click.Choice(["ollama", "nvidia"]), default="ollama", show_default=True)
+@click.option("--model", default=None, help="Model name; Ollama defaults to llama3, NVIDIA uses NVIDIA_MODEL.")
 @click.option(
     "--memory-path",
     default=DEFAULT_MEMORY_PATH,
@@ -184,17 +473,21 @@ def run(prompt, model, memory_path, no_builtin_tools, enable_desktop_tools, no_e
     is_flag=True,
     help="Don't extract durable facts from this conversation into the profile.",
 )
-def chat(message, model, memory_path, no_personality, no_learn):
+def chat(message, model, provider, memory_path, no_personality, no_learn):
     """Chat directly with the agent (general Q&A, code help, explanations)."""
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
         _ensure_memory_dir(memory_path)
 
-    agent = Agent(provider=OllamaProvider(model=model), memory_path=memory_path, learn=not no_learn)
+    memory_path, no_learn = _remote_settings(provider, memory_path, no_learn)
+    agent = Agent(provider=_select_provider(provider, model), memory_path=memory_path, learn=not no_learn)
     if no_personality:
         agent.personality = None
 
-    response = agent.chat(message)
+    try:
+        response = agent.chat(message)
+    except (NVIDIAProviderError, OllamaProviderError) as exc:
+        raise click.ClickException(str(exc)) from None
 
     click.echo(response)
 
@@ -242,7 +535,7 @@ def profile(memory_path, profile_path, clear, forget):
     help="Path to persistent memory JSON file.",
 )
 @click.option("--clear", is_flag=True, help="Clear stored memory.")
-@click.option("--n", default=10, help="Number of recent entries to show.")
+@click.option("--n", type=click.IntRange(0, 1000), default=10, help="Number of recent entries to show.")
 @click.option(
     "--search",
     default=None,
@@ -256,7 +549,8 @@ def memory(memory_path, clear, n, search):
     mem = Memory(path=memory_path)
 
     if clear:
-        mem.clear()
+        if not mem.clear():
+            raise click.ClickException("Memory could not be cleared on disk.")
         click.echo(f"Cleared memory at {memory_path}")
         return
 

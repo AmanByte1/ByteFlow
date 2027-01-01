@@ -28,15 +28,17 @@ import asyncio
 import json
 import os
 import platform
+import base64
+import hmac
+import secrets
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
 try:
-    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
     from fastapi.staticfiles import StaticFiles
     from fastapi.responses import HTMLResponse, JSONResponse
-    from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel
     import uvicorn
     import httpx
@@ -57,10 +59,44 @@ CORE_URL = os.environ.get("BYTEFLOW_CORE_URL", "http://localhost:7861")
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(title="ByteFlow Frontend", version="2.0.0", docs_url=None)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
-)
+# Protect the LAN UI, which can control the user's files and terminal.
+# When launching on LAN a random passphrase is printed to the local console.
+_access_token = os.environ.get("BYTEFLOW_ACCESS_TOKEN", "")
+_loopback_host = {"127.0.0.1", "::1", "localhost"}
+
+
+def _auth_ok(headers, client_host):
+    host = headers.get("host", "").lower()
+    origin = headers.get("origin")
+    from urllib.parse import urlsplit
+    try:
+        hostname = urlsplit("//" + host).hostname
+    except ValueError:
+        return False
+    if not hostname or (origin and origin not in {f"http://{host}", f"https://{host}"}):
+        return False
+    if not _access_token:
+        return hostname in _loopback_host and client_host in _loopback_host
+    auth = headers.get("authorization", "")
+    if not auth.startswith("Basic "):
+        return False
+    try:
+        user, password = base64.b64decode(auth[6:], validate=True).decode("utf-8").split(":", 1)
+        return user == "byteflow" and hmac.compare_digest(password.encode(), _access_token.encode())
+    except (ValueError, UnicodeError):
+        return False
+
+
+@app.middleware("http")
+async def protect_frontend(request: Request, call_next):
+    if not _auth_ok(request.headers, request.client.host if request.client else ""):
+        return JSONResponse({"ok": False, "error": "ByteFlow access requires authentication."}, 401,
+                            headers={"WWW-Authenticate": 'Basic realm="ByteFlow"'})
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 if STATIC.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
@@ -97,12 +133,12 @@ async def broadcast(event: str, data: dict):
 
 # ── Core proxy helpers ────────────────────────────────────────────────────────
 async def _core_get(path: str, **kwargs):
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
         r = await client.get(f"{CORE_URL}{path}", **kwargs)
         return r.json()
 
 async def _core_post(path: str, body: dict):
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
         r = await client.post(f"{CORE_URL}{path}", json=body)
         return r.json()
 
@@ -189,9 +225,34 @@ async def profile():
         return {"facts": []}
 
 
+# Browser Lab: local-only even if other ByteFlow features are available over LAN.
+@app.get("/browser",response_class=HTMLResponse)
+async def browser_lab(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return HTMLResponse("Browser Lab is only available on the local computer.",status_code=403)
+    return HTMLResponse((STATIC/"browser.html").read_text(encoding="utf-8"))
+
+@app.get("/api/browser/status")
+async def browser_status_proxy(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return JSONResponse({"ok":False,"error":"Browser Lab is local-only."},403)
+    return await _get("/browser/status")
+
+@app.post("/api/browser/{operation}")
+async def browser_proxy(operation: str,request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return JSONResponse({"ok":False,"error":"Browser Lab is local-only."},403)
+    if operation not in {"open","snapshot","screenshot","propose","action","close"}:
+        return JSONResponse({"ok":False,"error":"Unknown browser operation."},404)
+    return await _post("/browser/"+operation,await request.json())
+
+
 # ── WebSocket ─────────────────────────────────────────────────────────────────
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    if not _auth_ok(ws.headers, ws.client.host if ws.client else ""):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     _connections.append(ws)
     await ws.send_json({"event": "connected", "data": {}, "ts": datetime.now().isoformat()})
@@ -237,39 +298,80 @@ def print_qr(url: str):
 
 
 def start_server(host="0.0.0.0", port=7860, core_url="http://localhost:7861",
-                 open_browser=False, with_core=False, model="llama2"):
-    global CORE_URL
-    CORE_URL = core_url
+                 open_browser=False, with_core=False, model=None, provider="ollama", enable_browser=False):
+    global CORE_URL, _access_token
+    from urllib.parse import urlsplit
+    target = urlsplit(core_url)
+    if target.scheme != "http" or target.hostname not in _loopback_host or target.username or target.password or target.query or target.fragment or target.path not in {"", "/"}:
+        raise ValueError("Core URL must be a local HTTP origin.")
+    if enable_browser and (host not in _loopback_host or provider != "ollama"):
+        raise ValueError("Browser Lab is local-only and requires Ollama.")
+    CORE_URL = core_url.rstrip("/")
+    if host not in _loopback_host and not _access_token:
+        _access_token = secrets.token_urlsafe(24)
+        print("\nLAN login: byteflow / " + _access_token)
+        print("Use only on a trusted private network; plain HTTP is not encrypted.\n")
 
-    ip = get_local_ip()
+    ip = get_local_ip() if host not in _loopback_host else "127.0.0.1"
     phone_url = f"http://{ip}:{port}"
 
     print("\n" + "=" * 52)
     print("  ByteFlow Frontend  (lightweight proxy)")
     print("=" * 52)
-    print(f"  Phone URL : {phone_url}")
+    if host not in _loopback_host:
+        print(f"  Phone URL : {phone_url}")
     print(f"  Local     : http://localhost:{port}")
     print(f"  Core API  : {core_url}")
     print("=" * 52)
     print()
 
-    if with_core:
-        import subprocess, sys
-        subprocess.Popen(
-            [sys.executable, "-m", "byteflow.api_server", "--model", model],
-            cwd=str(HERE.parent)
-        )
-        print(f"  Started ByteFlow core on {core_url}")
-        import time; time.sleep(2)
+    child = None
+    try:
+        if with_core:
+            import subprocess, sys, socket, time
+            core_port = target.port or 80
+            # Do not attach to or stop a pre-existing process.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex(("127.0.0.1", core_port)) == 0:
+                    raise RuntimeError(f"Core port {core_port} is already in use. Choose another --core-port.")
+            child = subprocess.Popen(
+                [sys.executable, "-m", "byteflow.api_server", "--port", str(core_port),
+                 "--provider", provider] + (["--model", model] if model else []) + (["--browser"] if enable_browser else []),
+            )
+            deadline = time.monotonic() + 20
+            with httpx.Client(trust_env=False, timeout=1) as client:
+                while time.monotonic() < deadline:
+                    if child.poll() is not None:
+                        raise RuntimeError("ByteFlow core exited before it was ready. Run byteflow doctor.")
+                    try:
+                        response = client.get(f"{CORE_URL}/health")
+                        if response.status_code == 200 and response.json().get("ok") is True:
+                            break
+                    except (httpx.HTTPError, ValueError):
+                        pass
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError("ByteFlow core did not become ready within 20 seconds. Run byteflow doctor.")
+            print(f"  Core ready: {core_url}")
 
-    print("  Scan with your phone:\n")
-    print_qr(phone_url)
-    print()
+        if host not in _loopback_host:
+            print("  Scan with your phone:\n")
+            print_qr(phone_url)
+            print()
+        if open_browser:
+            import webbrowser
+            webbrowser.open(f"http://localhost:{port}")
 
-    if open_browser:
-        import webbrowser; webbrowser.open(f"http://localhost:{port}")
-
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -291,7 +393,8 @@ async def files(request: Request):
 
 @app.get("/files/browse")
 async def files_browse(path: str = "~"):
-    return await _get(f"/files/browse?path={path}")
+    from urllib.parse import urlencode
+    return await _get("/files/browse?" + urlencode({"path": path}))
 
 # Code assistant
 @app.post("/code")
@@ -315,7 +418,7 @@ async def schedule_get(task_id: str):
 
 @app.delete("/schedule/{task_id}")
 async def schedule_delete(task_id: str):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/schedule/{task_id}")
         return r.json()
 
@@ -383,7 +486,7 @@ async def memory_post(request: Request):
 
 @app.delete("/memory")
 async def memory_delete():
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/memory")
         return r.json()
 
@@ -395,7 +498,7 @@ async def models_list():
 
 async def _get(path: str):
     try:
-        async with httpx.AsyncClient(timeout=30) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=30) as c:
             r = await c.get(f"{CORE_URL}{path}")
             return r.json()
     except Exception as e:
@@ -404,14 +507,13 @@ async def _get(path: str):
 
 async def _post(path: str, body: dict):
     try:
-        async with httpx.AsyncClient(timeout=120) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=120) as c:
             r = await c.post(f"{CORE_URL}{path}", json=body)
             return r.json()
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, 503)
 
 
-from fastapi import Request
 
 # Phase 1 proxy routes
 @app.get("/settings")
@@ -434,7 +536,7 @@ async def shortcuts_post(request: Request):
 
 @app.delete("/settings/shortcuts/{sid}")
 async def shortcut_del(sid: str):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/settings/shortcuts/{sid}")
         return r.json()
 
@@ -470,13 +572,13 @@ async def history_pin(sid: str): return await _post(f"/history/{sid}/pin", {})
 
 @app.delete("/history/{sid}")
 async def history_del(sid: str):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/history/{sid}")
         return r.json()
 
 @app.delete("/history")
 async def history_clear():
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/history")
         return r.json()
 
@@ -491,7 +593,7 @@ async def p2_watch_read(request: Request):
 
 @app.delete("/watch/alerts")
 async def p2_watch_clear():
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/watch/alerts")
         return r.json()
 
@@ -504,7 +606,7 @@ async def p2_watch_add(request: Request):
 
 @app.delete("/watch/rules/{rule_id}")
 async def p2_watch_del(rule_id: str):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/watch/rules/{rule_id}")
         return r.json()
 
@@ -559,13 +661,13 @@ async def p3_kb_ask(request: Request): return await _post("/kb/ask", await reque
 
 @app.delete("/kb/source")
 async def p3_kb_rm(request: Request):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/kb/source", json=await request.json())
         return r.json()
 
 @app.delete("/kb")
 async def p3_kb_clear():
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/kb")
         return r.json()
 
@@ -580,7 +682,7 @@ async def p3_wf_get(wid: str): return await _get(f"/workflows/{wid}")
 
 @app.delete("/workflows/{wid}")
 async def p3_wf_del(wid: str):
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.delete(f"{CORE_URL}/workflows/{wid}")
         return r.json()
 

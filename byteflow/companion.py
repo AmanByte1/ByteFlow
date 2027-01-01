@@ -22,6 +22,18 @@ from pathlib import Path
 # ══════════════════════════════════════════════════════════
 # CONTROLLER
 # ══════════════════════════════════════════════════════════
+class _CompanionReply(str):
+    """Display text with a separate bounded speech summary.
+
+    It remains a str for existing queue/UI callers and avoids interpreting
+    the generated source itself as execution output.
+    """
+    def __new__(cls, text, speech_summary):
+        obj = super().__new__(cls, text)
+        obj.speech_summary = speech_summary
+        return obj
+
+
 class CompanionController:
     def __init__(self, agent, speak_replies=False):
         self.agent = agent
@@ -63,7 +75,7 @@ class CompanionController:
         def worker():
             try:
                 result = self.agent.run(message)
-                reply = self._fmt(result)
+                reply = self._format_result(result)
             except Exception as e:
                 reply = f"[Error: {e}]"
             self._last_reply = reply
@@ -79,25 +91,65 @@ class CompanionController:
         threading.Thread(target=worker, daemon=True).start()
 
     @staticmethod
-    def _fmt(result):
-        if isinstance(result, dict) and "code" in result:
-            lines = ["Here's the code:", "", result["code"]]
-            r = result.get("result")
-            if result.get("executed") and r is not None:
-                lines += ["", "Output:", r.format()]
-            return "\n".join(lines)
-        return str(result)
+    def _format_result(result):
+        if not isinstance(result, dict) or "code" not in result:
+            return str(result)
+        lines = ["Here's the code:", "", result["code"]]
+        execution = result.get("result")
+        if not result.get("executed") or execution is None:
+            summary = "I wrote the code for you."
+        else:
+            lines += ["", "Output:", execution.format()]
+            if getattr(execution, "timed_out", False):
+                summary = "I wrote the code, but execution timed out. See the output panel."
+            elif getattr(execution, "success", True) is False:
+                summary = "I wrote the code, but execution failed. See the output panel."
+            else:
+                output = getattr(execution, "stdout", None)
+                if output is None:
+                    # Compatibility for execution-result adapters exposing only format().
+                    output = execution.format()
+                    if output.startswith("--- stdout ---\n"):
+                        output = output[len("--- stdout ---\n"):]
+                summary = CompanionController._success_speech(output)
+        return _CompanionReply("\n".join(lines), summary)
+
+    # Compatibility with the shorthand used in the v3 companion.
+    _fmt = _format_result
+
+    @staticmethod
+    def _success_speech(output):
+        output = output.strip() if isinstance(output, str) else ""
+        if not output or output == "(no output)":
+            return "I wrote the code and ran it. There was no output."
+        # Never read long command output or logs aloud.
+        preview = " ".join(output.split())
+        if len(preview) > 180:
+            preview = preview[:180].rstrip() + "… See the output panel."
+        return "I wrote the code and ran it. The output was: " + preview
 
     @staticmethod
     def speech_friendly(reply):
+        summary = getattr(reply, "speech_summary", None)
+        if summary is not None:
+            return summary
         if reply.startswith("Here's the code:"):
-            if "Output:" in reply:
-                out = reply.split("Output:", 1)[1].strip()
-                out = out.replace("--- stdout ---","").replace("--- stderr ---","").strip()
-                if out:
-                    return f"Done. The output was: {out}"
-                return "Code written and executed — no output."
-            return "I wrote the code for you."
+            # Legacy formatted strings (not the structured runtime path).
+            separator = "\n\nOutput:\n"
+            if reply.count(separator) != 1:
+                return "I wrote the code for you. See the code panel."
+            out = reply.split(separator, 1)[1].strip()
+            if out.startswith("[Execution timed out]"):
+                return "I wrote the code, but execution timed out. See the output panel."
+            if "--- stderr ---" in out:
+                return "I wrote the code. See the output panel for execution details."
+            if out.startswith("--- stdout ---\n"):
+                return CompanionController._success_speech(out[len("--- stdout ---\n"):])
+            # The legacy display format cannot unambiguously distinguish
+            # arbitrary source text from output, so avoid speaking it.
+            if out == "(no output)":
+                return CompanionController._success_speech("")
+            return "I wrote the code for you. See the output panel."
         return reply[:300]
 
     def poll_reply(self):
