@@ -36,7 +36,7 @@ class LeadCompanion:
         self.agent = agent
         self.model = model
         self.pipeline = LeadGenerationPipeline(agent)
-        self.manager = LeadManager()
+        self.manager = self.pipeline.manager
         self.current_results = []
         self.settings = self._load_settings()
     
@@ -86,13 +86,23 @@ Would love to discuss how we can help grow your online presence! 💼
                 'success': True,
                 'query': query,
                 'total_found': len(leads),
+                'candidates': self.pipeline.candidates,
+                'candidate_count': len(self.pipeline.candidates),
+                'search_source': 'web_search (not Google Maps)',
+                'search_status': self.pipeline.crawler.search_status,
+                'note': 'Candidates require manual business and contact verification before outreach.',
                 'leads': leads,
                 'stats': self.manager.get_stats(),
             }
         except Exception as e:
+            self.current_results = []
             return {
                 'success': False,
                 'error': str(e),
+                'error_code': getattr(e, 'code', 'lead_discovery_error'),
+                'search_status': self.pipeline.crawler.search_status,
+                'candidate_count': 0,
+                'candidates': [],
             }
     
     def filter_leads(self, service_needed: str) -> list:
@@ -291,6 +301,9 @@ Examples:
         
         if result['success']:
             print(f"\n✅ Found {result['total_found']} qualified leads")
+            print(f"{result['candidate_count']} source-linked candidates (review required)")
+            for candidate in result['candidates']:
+                print(f"  • {candidate['name']} — {candidate['source_url']}")
             for i, lead in enumerate(result['leads'][:5], 1):
                 print(f"\n{i}. {lead['name']}")
                 print(f"   Rating: {lead['rating']}⭐")

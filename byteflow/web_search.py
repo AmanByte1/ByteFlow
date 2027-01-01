@@ -1,58 +1,53 @@
+"""Bounded web discovery with a no-key HTML adapter and optional SearXNG.
+
+SearXNG must be an operator-configured, trusted instance with JSON enabled.
+Search results are untrusted, source-linked excerpts, not verified facts.
+Legacy search() returns title/url/snippet or raises WebSearchError.
+Use search_report() for structured provider, status, attempts and evidence.
 """
-Free, no-API-key web search via DuckDuckGo's static HTML endpoint
-(html.duckduckgo.com) - works without JavaScript, no signup, no key.
-
-This is genuinely more fragile than a real search API: there's no
-stable contract, and DuckDuckGo can change their HTML structure or
-block requests at any time. Every function here is built to degrade
-honestly - on any failure (network error, blocked request, unexpected
-HTML), it returns a clear error string rather than crashing or
-silently returning nothing.
-
-Uses only the Python standard library (urllib, html.parser) - no new
-dependency required, consistent with the rest of ByteFlow.
-"""
-
+import hashlib
+import ipaddress
+import json
+import math
+import os
 import re
+import time
 import urllib.request
 import urllib.parse
 import urllib.error
+from datetime import datetime, timezone
 from html.parser import HTMLParser
-
+from html import unescape
 
 SEARCH_URL = "https://html.duckduckgo.com/html/"
+MAX_RESPONSE_BYTES = 2_000_000
+MAX_QUERY_CHARS = 500
+MAX_RESULTS = 30
+MAX_TIMEOUT = 30.0
 
-# A realistic browser User-Agent and the headers a real browser sends
-# alongside it - DuckDuckGo (like most sites) is far more likely to
-# serve a bot-challenge page instead of real results to a request that
-# only sets User-Agent and nothing else a browser would normally send.
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
 _REQUEST_HEADERS = {
-    "User-Agent": _USER_AGENT,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "User-Agent": "ByteFlow/1.0 web discovery",
+    "Accept": "text/html,application/xhtml+xml",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://duckduckgo.com/",
 }
 
-# Substrings that show up on DuckDuckGo's bot-challenge / "unusual
-# traffic" interstitial pages rather than a real results page. Checked
-# on the raw HTML before parsing, so a block gets reported honestly as
-# "search unavailable" instead of silently looking like "no results
-# for your query" - those are very different situations and a caller
-# should be told which one actually happened.
 _BLOCK_PAGE_MARKERS = (
-    "anomaly",
+    "anomaly-modal",
+    "anomaly.js",
     "unusual traffic",
     "problem-solving",
     "if you are seeing this",
 )
+_EMPTY_PAGE_MARKERS = ("no results found", "result--no-result", "no-results")
+_TRACKING_PARAMETERS = {"fbclid", "gclid", "msclkid", "mc_cid", "mc_eid"}
 
 
 class WebSearchError(Exception):
-    pass
+    """Stable machine-readable code, with a human-readable description."""
+    def __init__(self, message, code="unavailable", retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
 
 
 class _ResultParser(HTMLParser):
@@ -88,7 +83,8 @@ class _ResultParser(HTMLParser):
         classes = attrs_dict.get("class", "")
         href = attrs_dict.get("href", "")
 
-        if tag == "a" and ("result__a" in classes or "uddg=" in href):
+        if tag == "a" and ("result__a" in classes or ("uddg=" in href and not self._in_snippet and "result__snippet" not in classes)):
+            self._flush_current()
             self._current = {"title": "", "url": href, "snippet": ""}
             self._in_title_link = True
 
@@ -107,9 +103,16 @@ class _ResultParser(HTMLParser):
             self._snippet_depth -= 1
             if self._snippet_depth <= 0:
                 self._in_snippet = False
-                if self._current is not None:
-                    self.results.append(self._current)
-                    self._current = None
+                self._flush_current()
+
+    def _flush_current(self):
+        if self._current is not None:
+            self.results.append(self._current)
+            self._current = None
+
+    def close(self):
+        super().close()
+        self._flush_current()
 
     def handle_data(self, data):
         if self._in_title_link and self._current is not None:
@@ -125,91 +128,231 @@ def _clean_ddg_redirect_url(url):
     decode the real target URL; if it's already a plain URL (no
     redirect wrapper), return it unchanged.
     """
-    if "uddg=" in url:
-        parsed = urllib.parse.urlparse(url)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname in {"duckduckgo.com", "www.duckduckgo.com", "html.duckduckgo.com"} and parsed.path.rstrip("/") == "/l":
         query = urllib.parse.parse_qs(parsed.query)
-        if "uddg" in query:
-            return urllib.parse.unquote(query["uddg"][0])
+        if query.get("uddg"):
+            return query["uddg"][0]
     return url
 
 
 def _looks_like_block_page(html):
+    return any(marker in html[:15000].lower() for marker in _BLOCK_PAGE_MARKERS)
+
+
+def _plain(value, limit=1200):
+    if not isinstance(value, str):
+        return ""
+    # Snippets can contain HTML highlight markup and untrusted controls.
+    value = unescape(re.sub(r"<[^>]{1,200}>", " ", value))
+    return re.sub(r"\s+", " ", value).strip()[:limit]
+
+
+def _url_record(url):
+    """Return (display URL, stable dedup key), without rewriting functional query values."""
+    if not isinstance(url, str) or len(url) > 3000 or any(ord(c) < 32 or c.isspace() for c in url):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+        if parsed.scheme.lower() not in ("http", "https") or not host or parsed.username or parsed.password:
+            return None
+        if host.lower() == "localhost" or host.endswith(".local"):
+            return None
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            if "." not in host:
+                return None
+        normalized_host = host.encode("idna").decode("ascii").lower()
+        if ":" in normalized_host:
+            normalized_host = f"[{normalized_host}]"
+        if port and not ((parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)):
+            normalized_host += f":{port}"
+        path = parsed.path or "/"
+        display = urllib.parse.urlunsplit((parsed.scheme.lower(), normalized_host, path, parsed.query, ""))
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        # Only strip documented analytics parameters in the dedup key. Keep
+        # functional URL and ordering untouched in the displayed source.
+        relevant = [(k, v) for k, v in pairs if not (k.lower().startswith("utm_") or k.lower() in _TRACKING_PARAMETERS)]
+        canonical = urllib.parse.urlunsplit((parsed.scheme.lower(), normalized_host, path, urllib.parse.urlencode(relevant), ""))
+        return display, canonical
+    except (ValueError, UnicodeError):
+        return None
+
+
+def _normalize_rows(rows, limit):
+    results, seen = [], set()
+    for row in rows:
+        title = _plain(row.get("title"), 300)
+        snippet = _plain(row.get("snippet"))
+        target = _url_record(row.get("url"))
+        if not title or not target:
+            continue
+        url, key = target
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append({"title": title, "url": url, "snippet": snippet, "source_id": hashlib.sha256(key.encode()).hexdigest()[:16]})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _validate_request(query, max_results, timeout):
+    if not isinstance(query, str):
+        raise WebSearchError("Search query must be a string.", "invalid_query")
+    if len(query) > MAX_QUERY_CHARS or any(ord(c) < 32 and c not in "\t\n" for c in query):
+        raise WebSearchError("Search query is too long or contains invalid control characters.", "invalid_query")
+    # Catch obvious secret-bearing queries before sending to an external provider.
+    if re.search(r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:api[_ -]?key|password|access[_ -]?token)\s*[:=]\s*\S+|\bbearer\s+[A-Za-z0-9._~-]{12,})", query):
+        raise WebSearchError("Search query appears to contain a secret. Remove the credential before searching.", "unsafe_query")
+    try:
+        limit = max(0, min(MAX_RESULTS, int(max_results)))
+        seconds = float(timeout)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError()
+        return " ".join(query.split()), limit, min(seconds, MAX_TIMEOUT)
+    except (ValueError, TypeError, OverflowError):
+        raise WebSearchError("Invalid search limit or timeout.", "invalid_request") from None
+
+
+def _searx_endpoint():
+    configured = os.environ.get("BYTEFLOW_SEARXNG_URL", "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(configured)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError()
+        _ = parsed.port
+        # No implicit public instance discovery; only an explicitly configured
+        # service. Plain HTTP is acceptable solely on loopback.
+        if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError()
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/search"):
+            path += "/search"
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    except ValueError:
+        raise WebSearchError("Configure BYTEFLOW_SEARXNG_URL as a trusted HTTPS endpoint or loopback HTTP instance.", "configuration") from None
+
+
+def _fetch(url, headers, timeout):
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise WebSearchError("Search response exceeded the size limit.", "response_too_large")
+            return body.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code in (401, 403, 429):
+            raise WebSearchError(f"Search provider refused the request (HTTP {code}). No automatic retry.", "rate_limited" if code == 429 else "blocked") from exc
+        raise WebSearchError(f"Search request failed with HTTP {code}.", "http_error", code in (502, 503, 504)) from exc
+    except urllib.error.URLError as exc:
+        raise WebSearchError("Could not reach the search engine. Check your internet connection.", "network_error", True) from exc
+    except TimeoutError as exc:
+        raise WebSearchError("Search request timed out.", "timeout", True) from exc
+
+
+def _parse_ddg(body):
+    if _looks_like_block_page(body):
+        raise WebSearchError("DuckDuckGo returned an access challenge instead of results. No automatic retry.", "blocked")
+    parser = _ResultParser()
+    try:
+        parser.feed(body)
+        parser.close()
+        rows = []
+        for row in parser.results:
+            try:
+                rows.append({**row, "url": _clean_ddg_redirect_url(row["url"])})
+            except ValueError:
+                continue
+    except Exception as exc:
+        raise WebSearchError("Could not parse search results; provider page structure may have changed.", "parse_error") from exc
+    if not rows and not any(marker in body.lower() for marker in _EMPTY_PAGE_MARKERS):
+        raise WebSearchError("Unrecognized search page; no genuine zero-result response was confirmed.", "parse_error")
+    return rows, []
+
+
+def _parse_searx(body):
+    try:
+        payload = json.loads(body)
+        rows = payload.get("results")
+        if not isinstance(rows, list):
+            raise ValueError()
+        failures = payload.get("unresponsive_engines", [])
+        warnings = ["One or more configured search engines did not respond."] if failures else []
+        if not rows and failures:
+            raise WebSearchError("Search engines failed; zero results not confirmed.", "provider_unavailable")
+        return [
+            {"title": row.get("title"), "url": row.get("url"), "snippet": row.get("content")}
+            for row in rows if isinstance(row, dict)
+        ], warnings
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise WebSearchError("Invalid SearXNG JSON response. Check that JSON output is enabled.", "parse_error") from exc
+
+
+def search_report(query, max_results=5, timeout=10, *, provider=None):
+    """Structured discovery; errors never look like genuine no-results.
+
+    timeout is the total retry budget and per-request socket timeout, capped
+    at 30s; urllib/socket timeouts are not a hard wall-clock cancellation.
+    At most one retry is permitted for transient network/502/503/504 errors.
     """
-    True if `html` looks like a DuckDuckGo bot-challenge/anomaly page
-    rather than a normal results page. Checked on a lowercased slice of
-    the body so this stays cheap on large pages.
-    """
-    sample = html[:5000].lower()
-    return any(marker in sample for marker in _BLOCK_PAGE_MARKERS)
+    selected = provider if provider is not None else os.environ.get("BYTEFLOW_SEARCH_PROVIDER", "duckduckgo")
+    provider = selected.strip().lower() if isinstance(selected, str) else "invalid"
+    report = {"provider": provider, "status": "error", "results": [], "attempts": 0,
+              "error_code": None, "error": None, "warnings": [],
+              "retrieved_at": datetime.now(timezone.utc).isoformat()}
+    started = time.monotonic()
+    try:
+        query, limit, seconds = _validate_request(query, max_results, timeout)
+        if not query or not limit:
+            report["status"] = "no_results"
+            return report
+        if provider == "duckduckgo":
+            url = f"{SEARCH_URL}?{urllib.parse.urlencode({'q': query})}"
+            headers, parser = _REQUEST_HEADERS, _parse_ddg
+        elif provider == "searxng":
+            url = f"{_searx_endpoint()}?{urllib.parse.urlencode({'q': query, 'format': 'json', 'safesearch': 1})}"
+            headers, parser = {**_REQUEST_HEADERS, "Accept": "application/json"}, _parse_searx
+        else:
+            raise WebSearchError("Unknown search provider. Choose duckduckgo or searxng.", "configuration")
+        deadline = started + seconds
+        for attempt in range(2):
+            report["attempts"] += 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WebSearchError("Search request timed out.", "timeout")
+            try:
+                body = _fetch(url, headers, remaining)
+                raw, warnings = parser(body)
+                results = _normalize_rows(raw, limit)
+                if raw and not results:
+                    raise WebSearchError("Search results did not contain usable public source URLs.", "parse_error")
+                report.update(status="ok" if results else "no_results", results=results, warnings=warnings)
+                break
+            except WebSearchError as exc:
+                if not exc.retryable or attempt == 1 or deadline - time.monotonic() < .3:
+                    raise
+                time.sleep(.15)
+    except WebSearchError as exc:
+        report.update(status="error", error_code=exc.code, error=str(exc))
+    finally:
+        report["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    return report
 
 
 def search(query, max_results=5, timeout=10):
-    """
-    Search the web via DuckDuckGo's HTML endpoint. Returns a list of
-    dicts: [{"title": ..., "url": ..., "snippet": ...}, ...], up to
-    max_results entries. Returns an empty list if there are genuinely
-    no results. Raises WebSearchError with a clear message on network
-    failure, if DuckDuckGo serves a bot-challenge page instead of
-    results, or if the response can't be parsed at all - callers
-    should catch this and degrade gracefully (see agent.py's
-    web_search tool). This distinction matters: "genuinely no results"
-    and "the request got blocked" look identical to a naive caller
-    unless blocking is detected explicitly, which is what
-    _looks_like_block_page() is for.
-    """
-    if not query or not query.strip():
-        return []
-
-    params = urllib.parse.urlencode({"q": query})
-    url = f"{SEARCH_URL}?{params}"
-
-    request = urllib.request.Request(url, headers=_REQUEST_HEADERS)
-
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            html = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        raise WebSearchError(
-            f"Search request failed with HTTP {e.code}. "
-            f"DuckDuckGo may be rate-limiting or blocking this request."
-        ) from e
-    except urllib.error.URLError as e:
-        raise WebSearchError(
-            f"Could not reach the search engine: {e.reason}. "
-            f"Check your internet connection."
-        ) from e
-    except TimeoutError as e:
-        raise WebSearchError(f"Search request timed out after {timeout}s.") from e
-
-    if _looks_like_block_page(html):
-        raise WebSearchError(
-            "DuckDuckGo returned a bot-detection/anomaly page instead of "
-            "results for this request - it's blocking automated traffic "
-            "from this network right now, not reporting a genuine "
-            "zero-result search. Waiting a bit before retrying, or "
-            "switching networks, usually resolves this."
-        )
-
-    parser = _ResultParser()
-    try:
-        parser.feed(html)
-    except Exception as e:
-        raise WebSearchError(
-            f"Could not parse search results - the search engine's page "
-            f"structure may have changed. ({e})"
-        ) from e
-
-    results = []
-    for r in parser.results:
-        title = re.sub(r"\s+", " ", r["title"]).strip()
-        snippet = re.sub(r"\s+", " ", r["snippet"]).strip()
-        url_clean = _clean_ddg_redirect_url(r["url"])
-        if title and url_clean:
-            results.append({"title": title, "url": url_clean, "snippet": snippet})
-        if len(results) >= max_results:
-            break
-
-    return results
+    """Backwards-compatible list API, raising on blocked/failed discovery."""
+    report = search_report(query, max_results=max_results, timeout=timeout)
+    if report["status"] == "error":
+        raise WebSearchError(report["error"], report["error_code"])
+    return [{key: row[key] for key in ("title", "url", "snippet")} for row in report["results"]]
 
 
 def search_formatted(query, max_results=5, timeout=10):

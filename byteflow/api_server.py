@@ -184,6 +184,22 @@ async def status():
     }
 
 
+@app.get("/dashboard/tasks")
+async def task_dashboard():
+    """Local task metadata only; do not initialize agents or retrieve secrets."""
+    import sqlite3
+    from byteflow.task_dashboard import snapshot
+    from byteflow.providers.automation_model import PROVIDERS
+    headers = {"Cache-Control": "no-store"}
+    try:
+        data = await asyncio.to_thread(snapshot)
+    except (sqlite3.Error, OSError):
+        return JSONResponse({"ok": False, "error": "Task history is unavailable."},
+                            status_code=503, headers=headers)
+    return JSONResponse({"ok": True, **data, "model": _model, "provider": _provider,
+                         "supported_providers": list(PROVIDERS)}, headers=headers)
+
+
 @app.get("/health")
 async def health():
     """Lightweight ping — just confirms server is alive."""
@@ -685,19 +701,32 @@ async def profile():
 
 
 # ── Routes — Automate ─────────────────────────────────────────────────────────
+# The legacy automation API returns strings from tasks, including errors.
+# Never mistake those reported failures for successful execution.
+def _automation_result(task_name, result, **extra):
+    possible_error = result[0] if isinstance(result, list) and len(result) == 1 else result
+    if isinstance(possible_error, str) and possible_error.startswith(
+        ("Error:", "Error ", "[AutomationTask Error")
+    ):
+        return JSONResponse({"ok": False, "task": task_name, "error": possible_error}, 422)
+    result_str = json.dumps(result, default=str) if isinstance(result, (dict, list)) else str(result)
+    return {"ok": True, "task": task_name, "result": result_str, **extra}
+
+
 @app.post("/automate")
 async def automate(req: AutomateRequest):
     auto = get_automator()
     if not auto:
         return JSONResponse({"ok": False, "error": "byteflow_automator not installed"}, 503)
+    if req.task not in auto.registry:
+        return JSONResponse({"ok": False, "error": "Unknown automation task."}, 404)
     try:
         loop = asyncio.get_event_loop()
         result = await asyncio.wait_for(
             loop.run_in_executor(None, lambda: auto.run_task(req.task, *req.args, **req.kwargs)),
             timeout=60
         )
-        result_str = json.dumps(result, default=str) if isinstance(result, (dict, list)) else str(result)
-        return {"ok": True, "task": req.task, "result": result_str}
+        return _automation_result(req.task, result)
     except asyncio.TimeoutError:
         return JSONResponse({"ok": False, "error": "Task timed out"}, 408)
     except Exception as e:
@@ -710,17 +739,14 @@ async def automate_nl(req: NLAutomateRequest):
     auto = get_automator()
 
     if not auto:
-        loop = asyncio.get_event_loop()
-        try:
-            result = await asyncio.wait_for(
-                loop.run_in_executor(None, agent.run, req.goal),
-                timeout=90
-            )
-            return {"ok": True, "task": "agent.run", "result": str(result)}
-        except Exception as e:
-            return JSONResponse({"ok": False, "error": friendly_error(e)}, 500)
+        return JSONResponse({"ok": False, "error": "Automator unavailable."}, 503)
 
-    task_summary = auto.registry.summary()
+    # The old registry safe flag includes shell, script, environment mutation and
+    # file-write tasks. Model-generated calls may use only this read-only subset.
+    allowed = {"current_time", "which", "check_tools", "system_info",
+               "list_folder", "file_info", "search_files", "read_file"}
+    task_summary = "\n".join(t.describe() for t in auto.registry.all()
+                             if t.name in allowed and t.safe)
     prompt = (
         f"Automation tasks available:\n{task_summary}\n\n"
         f"User wants: {req.goal}\n\n"
@@ -744,29 +770,24 @@ async def automate_nl(req: NLAutomateRequest):
     except Exception:
         plan = {}
 
+    if not isinstance(plan, dict):
+        return JSONResponse({"ok": False, "error": "Invalid task plan."}, 422)
     task_name = plan.get("task")
     args = plan.get("args", [])
-
-    if task_name and task_name in auto.registry:
-        try:
-            result = await asyncio.wait_for(
-                loop.run_in_executor(None, lambda: auto.run_task(task_name, *args)),
-                timeout=60
-            )
-            result_str = json.dumps(result, default=str) if isinstance(result, (dict, list)) else str(result)
-            return {"ok": True, "task": task_name, "args": args, "result": result_str}
-        except Exception as e:
-            return JSONResponse({"ok": False, "error": str(e)}, 500)
-
-    # fallback to agent
+    if not isinstance(task_name, str) or not isinstance(args, list):
+        return JSONResponse({"ok": False, "error": "No valid read-only automation plan."}, 422)
+    task = auto.registry.get(task_name)
+    if not task or task_name not in allowed or not task.safe:
+        return JSONResponse({"ok": False, "error": "This operation requires a reviewed local task."}, 403)
     try:
         result = await asyncio.wait_for(
-            loop.run_in_executor(None, agent.run, req.goal),
-            timeout=90
+            loop.run_in_executor(None, lambda: auto.run_task(task_name, *args)), timeout=60
         )
-        return {"ok": True, "task": "agent.run", "result": str(result)}
+        return _automation_result(task_name, result, args=args)
+    except asyncio.TimeoutError:
+        return JSONResponse({"ok": False, "error": "Task timed out."}, 408)
     except Exception as e:
-        return JSONResponse({"ok": False, "error": friendly_error(e)}, 500)
+        return JSONResponse({"ok": False, "error": str(e)}, 500)
 
 
 @app.get("/tasks")

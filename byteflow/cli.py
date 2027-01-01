@@ -882,16 +882,20 @@ def open_(target, show_list):
     help="Also load an extension from this folder (e.g. a sibling project like DataLab). "
          "Repeatable: --extension-path X --extension-path Y",
 )
+@click.option("--safe-chat/--legacy-tools",default=True,help="Default unified chat with reviewed actions; opt into legacy tools if needed.")
+@click.option("--provider",type=click.Choice(["ollama","openai","nvidia","gemini","anthropic","compatible"]),default="ollama")
+@click.option("--api-base",default=None)
+@click.option("--allow-remote-content",is_flag=True,help="Explicitly send the current conversation turns to the selected API; no local memory is included.")
+@click.option("--personal-profile",type=click.Path(exists=True,dir_okay=False,path_type=str),default=None,help="Opt in to a private local JSON profile for verified Ollama plain chat only.")
 def companion(model, memory_path, no_desktop_tools, voice_input, voice_output, voice, conversation_mode,
-              no_extensions, extension_path):
+              no_extensions, extension_path,safe_chat,provider,api_base,allow_remote_content,personal_profile):
     """
     Launch the ByteFlow desktop companion - a small always-on-top robot
     character. Click it to open a chat panel, drag it to move it, or
     right-click to quit. Blocks until you close it.
 
-    The companion has the same capabilities as `byteflow run`: it can
-    do math via real tools, generate AND run code, and falls back to
-    plain chat for everything else - not just conversation.
+    The default unified chat handles conversation and scoped research tasks
+    with explicit approval. Use --legacy-tools for the older agent workflow.
 
     Requires tkinter (ships with Python on Windows/macOS; on Linux you
     may need: sudo apt install python3-tk). Voice features are optional
@@ -907,6 +911,44 @@ def companion(model, memory_path, no_desktop_tools, voice_input, voice_output, v
             "On Linux: sudo apt install python3-tk"
         )
         raise SystemExit(1)
+
+    if safe_chat:
+        from types import SimpleNamespace
+        from .conversation import Conversation, CompanionRoute, local_task_runner, launch_embedded_browser, schedule_store, public_search, prepare_chat_model
+        from .providers.automation_model import AutomationModel, AutomationModelError
+        from .task_agent import TaskStore
+        from .model_registry import resolve_model
+        from .companion import run_companion
+        if provider != "ollama" and not allow_remote_content:
+            raise click.ClickException("Remote conversation requires --allow-remote-content. The current bounded conversation will be sent to that provider.")
+        try:
+            selected = resolve_model(model) if provider == "ollama" else model
+            if provider != "ollama" and model == "llama3":
+                selected = None
+            dialogue = AutomationModel(provider,selected,base_url=api_base,allow_remote=allow_remote_content).prepare()
+        except AutomationModelError as exc:
+            raise click.ClickException(str(exc)) from None
+        from pathlib import Path
+        from .saved_memory import SavedMemoryStore
+        from .connectors import public_repository_evidence
+        from .web_research import research
+        if personal_profile:
+            from .private_personalization import load_personal_profile
+            try:
+                load_personal_profile(personal_profile)
+            except (ValueError,OSError):
+                raise click.ClickException("Private profile is invalid or unreadable.") from None
+        from .coding_workflow import CodingJournal
+        route=CompanionRoute(Conversation(dialogue,personalization_path=personal_profile),TaskStore,runner=local_task_runner(dialogue,TaskStore),
+                             browser_launcher=launch_embedded_browser,schedule_factory=lambda:schedule_store(TaskStore),
+                             searcher=public_search,memory_factory=lambda:SavedMemoryStore(Path.home()/".byteflow"/"saved_memory.sqlite3"),
+                             repository_reader=public_repository_evidence,researcher=research,model_factory=prepare_chat_model,journal_factory=CodingJournal)
+        run_companion(agent=SimpleNamespace(provider=dialogue),conversation_route=route,
+                      voice_input=voice_input or voice,voice_output=voice_output or voice,
+                      conversation_mode=conversation_mode)
+        return
+    if provider != "ollama" or api_base or allow_remote_content or personal_profile:
+        raise click.ClickException("Use --safe-chat with provider or private profile options.")
 
     memory_path = None if memory_path.lower() == "none" else memory_path
     if memory_path:
