@@ -220,7 +220,9 @@ def build_repository_map(root, goal):
                     else:
                         truncated = True
                     continue
-                if not entry.is_file(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_nlink != 1:
+                # Windows DirEntry.stat can report zero links for regular files.
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     continue
                 kind = "manifest" if path.name in MANIFESTS else "source"
                 if kind != "manifest" and path.suffix.lower() not in SOURCE_EXT:

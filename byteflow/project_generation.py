@@ -48,6 +48,10 @@ def _bounded_text(value, description, limit=MAX_BRIEF_BYTES):
 def _check_source(text, path):
     _bounded_text(text, "Generated source", MAX_FILE_BYTES)
     ext = PurePosixPath(path).suffix.lower()
+    if ext in {".js", ".css"} and re.match(
+        r"(?is)^\s*(?:\ufeff\s*)?(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html|head|body|script|style)\b", text
+    ):
+        raise ProjectGenerationError(f"Expected standalone source for {path}, received HTML markup.")
     if ext in {".html", ".css", ".js"}:
         # The heuristic rejects common remote-network and executable loading
         # patterns. This is NOT a sandbox or proof arbitrary JS is safe.
@@ -118,6 +122,14 @@ class ProjectGenerator:
             "Do not output Markdown fences. The content must be a complete file, not a patch or placeholder. "
             f"JSON schema: {json.dumps(FILE_SCHEMA)}"
         )
+        contract = {
+            ".css": "Write only standalone CSS rules for the existing HTML. Start with a CSS selector. No HTML, style tags or JavaScript.",
+            ".js": "Write only standalone JavaScript for the existing HTML IDs. Start with JavaScript declarations. Implement every requested interaction. No HTML document, script tags or CSS.",
+            ".html": "Write only the HTML document. Link the manifest assets by relative path.",
+        }.get(PurePosixPath(path).suffix.lower())
+        if contract:
+            system += f" Current output file is {path}. {contract}"
+            payload_data["output_requirement"] = contract
         prompt = json.dumps(payload_data, ensure_ascii=False)
         if len((system + prompt).encode("utf-8")) > MAX_PROMPT:
             raise ProjectGenerationError("Project context exceeds the local model prompt budget; select fewer files.")
