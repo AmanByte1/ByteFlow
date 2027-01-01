@@ -1,0 +1,59 @@
+{
+  "name": "byteflow-local-review",
+  "displayName": "ByteFlow Local Review",
+  "description": "Review explicitly supplied local ByteFlow edit proposals with a native VS Code diff.",
+  "version": "0.1.0",
+  "publisher": "amanbyte",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Local source snapshots and reviewed edits require a trusted workspace."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "This extension works only with local files."
+    }
+  },
+  "activationEvents": [
+    "onCommand:byteflow.exportReviewRequest",
+    "onCommand:byteflow.reviewProposal",
+    "onCommand:byteflow.applyReviewedProposal",
+    "onCommand:byteflow.discardProposal"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "byteflow.exportReviewRequest",
+        "title": "ByteFlow: Export Local Review Request"
+      },
+      {
+        "command": "byteflow.reviewProposal",
+        "title": "ByteFlow: Review Local Edit Proposal"
+      },
+      {
+        "command": "byteflow.applyReviewedProposal",
+        "title": "ByteFlow: Apply Reviewed Proposal"
+      },
+      {
+        "command": "byteflow.discardProposal",
+        "title": "ByteFlow: Discard Reviewed Proposal"
+      }
+    ]
+  },
+  "scripts": {
+    "check": "node --check extension.js && node --check review.js && node --check make-proposal.js",
+    "test": "node --test test/*.test.js",
+    "propose": "node make-proposal.js"
+  }
+}
