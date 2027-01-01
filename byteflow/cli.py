@@ -53,6 +53,7 @@ def cli():
       byteflow start --browser                opt-in browser lab with manual approvals
       byteflow browse https://example.com      control Chromium from your terminal
       byteflow task --help                     create/resume persistent browser tasks
+      byteflow workspace --help                research a local project and draft reports
       byteflow start --lan                    phone UI on trusted local Wi-Fi
       byteflow chat "hello"                    plain conversation
 
@@ -292,6 +293,47 @@ def task_cancel(task_id,db):
     from .task_agent import TaskStore,TaskError,DEFAULT_DB
     try: click.echo(TaskStore(db or DEFAULT_DB).cancel(task_id)["status"])
     except TaskError as exc: raise click.ClickException(str(exc)) from None
+
+
+@cli.group()
+def workspace():
+    """Local-only project research and reviewed draft automation."""
+
+
+@workspace.command("create")
+@click.argument("root",type=click.Path(exists=True,file_okay=False))
+@click.argument("goal")
+@click.option("--output",required=True,help="New .md or .txt path relative to the chosen folder.")
+@click.option("--max-steps",type=click.IntRange(1,40),default=16)
+@click.option("--db",type=click.Path(),default=None)
+def workspace_create(root,goal,output,max_steps,db):
+    import json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .workspace_tools import WorkspaceError
+    try:click.echo(json.dumps(TaskStore(db or DEFAULT_DB).create_workspace(goal,root,output,max_steps),indent=2))
+    except (TaskError,WorkspaceError,OSError) as exc:raise click.ClickException(str(exc)) from None
+
+
+@workspace.command("run")
+@click.argument("task_id")
+@click.option("--model",default=None)
+@click.option("--db",type=click.Path(),default=None)
+def workspace_run(task_id,model,db):
+    import asyncio,json
+    from .task_agent import TaskStore,TaskError,DEFAULT_DB
+    from .workspace_agent import run_workspace
+    from .providers.automation_model import AutomationModel,AutomationModelError
+    try:
+        store=TaskStore(db or DEFAULT_DB)
+        provider=AutomationModel("ollama",model).prepare()
+        def confirm(proposal,scope):
+            click.echo("Draft destination: "+str(scope.output))
+            click.echo(proposal["text"])
+            return click.confirm("Create this exact new draft?",default=False)
+        state,answer=asyncio.run(run_workspace(store,task_id,provider,confirm,click.echo))
+        click.echo(json.dumps(state,indent=2))
+        if answer:click.echo("Model answer (requires review): "+answer)
+    except (TaskError,AutomationModelError,OSError) as exc:raise click.ClickException(str(exc)) from None
 
 
 @cli.command()

@@ -50,7 +50,9 @@ class TaskStore:
               expected TEXT, readonly INTEGER NOT NULL, budget INTEGER NOT NULL,
               steps INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'queued',
               note TEXT NOT NULL DEFAULT '', events TEXT NOT NULL DEFAULT '[]',
-              updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+              updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, kind TEXT NOT NULL DEFAULT 'browser')""")
+            if "kind" not in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'browser'")
 
     @contextmanager
     def connect(self):
@@ -76,6 +78,20 @@ class TaskStore:
                        (identifier,goal,url,expected,int(readonly),budget))
         return self.get(identifier)
 
+    def create_workspace(self,goal,root,output,budget=16):
+        if not isinstance(goal,str) or not goal.strip() or len(goal)>1500:
+            raise TaskError("Enter a goal of 1–1500 characters.")
+        if not isinstance(budget,int) or isinstance(budget,bool) or not 1<=budget<=MAX_STEPS:
+            raise TaskError("Invalid step budget.")
+        from .workspace_tools import Workspace
+        scope=Workspace(root,output)
+        if scope.output.exists(): raise TaskError("Proposed output already exists; choose a new name.")
+        i=uuid.uuid4().hex[:16]
+        with self.connect() as db:
+            db.execute("INSERT INTO tasks(id,goal,url,expected,readonly,budget,kind) VALUES(?,?,?,?,?,?,?)",
+                       (i,goal,str(scope.root),output,0,budget,"workspace"))
+        return self.get(i)
+
     def get(self, identifier):
         with self.connect() as db:
             row=db.execute("SELECT * FROM tasks WHERE id=?",(identifier,)).fetchone()
@@ -86,7 +102,7 @@ class TaskStore:
 
     def list(self):
         with self.connect() as db:
-            return [dict(x) for x in db.execute("SELECT id,goal,status,steps,budget,updated FROM tasks ORDER BY updated DESC,id LIMIT 100")]
+            return [dict(x) for x in db.execute("SELECT id,goal,status,steps,budget,updated,kind FROM tasks ORDER BY updated DESC,id LIMIT 100")]
 
     def claim(self, identifier):
         with self.connect() as db:
@@ -96,7 +112,7 @@ class TaskStore:
 
     def event(self, identifier, kind, outcome, *, count=False):
         # Only controlled enum/action names; never persist model contents or page text.
-        if kind not in {"navigate","click","fill","select","scroll","back","refresh","done","planner","browser"}:
+        if kind not in {"navigate","click","fill","select","scroll","back","refresh","done","planner","browser","list_files","read_text","search_text","write_draft"}:
             raise TaskError("Invalid event.")
         if outcome not in {"proposed","executed","invalid","uncertain","declined","observed","review"}:
             raise TaskError("Invalid event outcome.")
@@ -235,6 +251,7 @@ async def run_task(store, identifier, provider, browser, approve, report=lambda 
     An interrupted action is never replayed, and unknown outcomes halt rather
     than retry a possibly side-effecting action. Fresh context on every resume.
     """
+    if store.get(identifier)["kind"]!="browser": raise TaskError("Use workspace run to execute this task.")
     task=store.claim(identifier)
     invalid=0
     answer=""
