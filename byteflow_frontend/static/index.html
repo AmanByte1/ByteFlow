@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#0a0a0f">
@@ -613,6 +613,7 @@ button,input,textarea,select{font-family:var(--font)}
 <!-- ── Nav ── -->
 <div id="nav">
   <div class="nav-tab active" onclick="switchTab('chat')"><span class="ti">💬</span>Chat</div>
+  <a class="nav-tab" href="/dashboard" style="text-decoration:none"><span class="ti">▤</span>Tasks</a>
   <a class="nav-tab" href="/browser" style="text-decoration:none"><span class="ti">🌐</span>Browser</a>
   <div class="nav-tab" onclick="switchTab('voice')"><span class="ti">🎙️</span>Voice</div>
   <div class="nav-tab" onclick="switchTab('files')"><span class="ti">📁</span>Files</div>
@@ -1190,6 +1191,7 @@ button,input,textarea,select{font-family:var(--font)}
 // ════════════════════════════════════════════════════════════
 const API = '';
 let chatMode = 'run';
+let chatInFlight = false;
 let currentPath = '~';
 let allFiles = [];
 let codeLang = 'python';
@@ -1298,8 +1300,14 @@ function addMsg(role, text) {
   const el = document.createElement('div');
   el.className = `msg ${role}`;
   const t = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
-  const copyBtn = role === 'bot' ? `<button class="msg-copy" onclick="copyText(this,'${esc(text)}')">Copy</button>` : '';
-  el.innerHTML = `<div class="bubble">${esc(text)}</div><div class="msg-meta"><span class="msg-time">${t}</span>${copyBtn}</div>`;
+  el.innerHTML = `<div class="bubble"></div><div class="msg-meta"><span class="msg-time">${t}</span></div>`;
+  el.querySelector('.bubble').textContent = text;
+  if (role === 'bot') {
+    const button = document.createElement('button');
+    button.className = 'msg-copy'; button.textContent = 'Copy';
+    button.addEventListener('click', () => copyText(button, text));
+    el.querySelector('.msg-meta').appendChild(button);
+  }
   wrap.appendChild(el);
   wrap.scrollTop = wrap.scrollHeight;
 }
@@ -1316,7 +1324,8 @@ function removeThinking() { document.getElementById('thinking')?.remove(); }
 
 async function sendChat() {
   const inp = document.getElementById('msg-input');
-  const text = inp.value.trim(); if (!text) return;
+  const text = inp.value.trim(); if (!text || chatInFlight) return;
+  chatInFlight = true; document.getElementById('send-btn').disabled = true;
   inp.value = ''; inp.style.height = 'auto';
   addMsg('user', text); addThinking(); setDot('thinking');
   try {
@@ -1326,13 +1335,15 @@ async function sendChat() {
     });
     const d = await r.json();
     removeThinking();
-    if (d.ok === false) { addMsg('error', '⚠️ ' + d.error); }
-    else { addMsg('bot', d.response || '(no response)'); }
+    if (!r.ok || d.ok === false) { addMsg('error', '⚠️ ' + (d.error || 'Request failed')); setDot('error'); }
+    else { addMsg('bot', d.response || '(no response)'); setDot('online'); }
   } catch(e) {
     removeThinking();
     addMsg('error', '⚠️ Cannot reach ByteFlow. Is the server running?');
+    setDot('error');
+  } finally {
+    chatInFlight = false; document.getElementById('send-btn').disabled = false;
   }
-  setDot('online');
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2693,7 +2704,7 @@ switchTab = function(name) {
   document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
   const panel = document.getElementById(name + '-panel');
   if (panel) panel.classList.add('active');
-  const tabs = ['chat','voice','files','code','terminal','schedule','watch','workflows','kb','integrations','plugins','devices','history','settings'];
+  const tabs = ['chat','browser','voice','files','code','terminal','schedule','watch','workflows','kb','integrations','plugins','devices','history','settings'];
   const idx = tabs.indexOf(name);
   if (idx >= 0) document.querySelectorAll('.nav-tab')[idx]?.classList.add('active');
   if (name === 'files') browseDir(currentPath);

@@ -35,14 +35,17 @@ class _CompanionReply(str):
 
 
 class CompanionController:
-    def __init__(self, agent, speak_replies=False):
+    def __init__(self, agent, speak_replies=False, conversation_route=None):
         self.agent = agent
+        self.conversation_route = conversation_route
+        self.displayed_review_token=None
         self.replies = queue.Queue()
         self._busy = False
         self._pending = []
         self._lock = threading.Lock()
         self.speaker = None
         self._last_reply = ""
+        self._speaking = threading.Event()
         if speak_replies:
             try:
                 from .voice import Speaker, tts_available
@@ -58,9 +61,29 @@ class CompanionController:
     def speak(self, text):
         if not self.speaker or not text:
             return
-        threading.Thread(target=lambda: self.speaker.speak(text), daemon=True).start()
+        if self._speaking.is_set():
+            return
+        self._speaking.set()
+        def speech_worker():
+            try:
+                self.speaker.speak(text)
+            finally:
+                self._speaking.clear()
+        threading.Thread(target=speech_worker, daemon=True).start()
 
-    def send(self, message):
+    def send(self, message, *, spoken=False, review_token=None):
+        if self.conversation_route is not None:
+            try:
+                reply = self.conversation_route.handle(message,spoken=spoken,review_token=review_token)
+                if reply:
+                    self.replies.put(reply)
+            except Exception as exc:
+                from .conversation import ConversationError
+                from .task_agent import TaskError
+                from .workspace_tools import WorkspaceError
+                from .browser_control import BrowserControlError
+                self.replies.put(str(exc) if isinstance(exc,(ConversationError,TaskError,WorkspaceError,BrowserControlError)) else "Request failed. Check task scope and configuration.")
+            return
         if not message.strip():
             return
         with self._lock:
@@ -153,6 +176,13 @@ class CompanionController:
         return reply[:300]
 
     def poll_reply(self):
+        if self.conversation_route is not None:
+            event=self.conversation_route.poll()
+            if event is not None:
+                self.replies.put(event)
+            result=self.conversation_route.conversation.wait(0)
+            if result is not None:
+                self.replies.put(result.text)
         try:
             return self.replies.get_nowait()
         except queue.Empty:
@@ -188,7 +218,7 @@ C = {
     "listen":  "#9060f0",
 }
 
-PANEL_W, PANEL_H = 400, 560
+PANEL_W, PANEL_H = 460, 640
 ORB_S = 100   # canvas size
 
 
@@ -264,7 +294,7 @@ def draw_orb(canvas, cx, cy, r, color, phase, state):
 # ══════════════════════════════════════════════════════════
 def run_companion(agent=None, model="llama3", voice_output=False,
                   voice_input=False, conversation_mode=False,
-                  enable_desktop_tools=True):
+                  enable_desktop_tools=True, conversation_route=None):
 
     import tkinter as tk
     from tkinter import font as tkfont
@@ -288,8 +318,10 @@ def run_companion(agent=None, model="llama3", voice_output=False,
             except Exception:
                 pass
 
-    # Wire automator
+    # Wire legacy automator only outside permissioned chat.
     try:
+        if conversation_route is not None:
+            raise ImportError
         from byteflow_automator import Automator
         from byteflow.tools import Tool
         _auto = Automator()
@@ -300,7 +332,7 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     except ImportError:
         _auto_ref = None
 
-    controller = CompanionController(agent, speak_replies=voice_output)
+    controller = CompanionController(agent, speak_replies=voice_output, conversation_route=conversation_route)
 
     # ── State ────────────────────────────────────────────────
     st = {
@@ -364,7 +396,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     model_badge = tk.Label(hdr, text=f"⚡ {st['model']}", font=F_SML,
                            bg=C["ink"], fg=C["amber"],
                            cursor="hand2", padx=6, pady=2)
-    model_badge.place(x=PANEL_W-120, y=14)
+    model_badge.place(x=PANEL_W-140, y=14)
+    model_badge.bind("<Button-1>",lambda e: switch_tab("settings" if st["active_tab"]=="chat" else "chat"))
 
     close_lbl = tk.Label(hdr, text="✕", font=F_BOLD,
                          bg="#04080f", fg=C["t3"], cursor="hand2")
@@ -373,18 +406,9 @@ def run_companion(agent=None, model="llama3", voice_output=False,
 
     tk.Frame(panel, bg=C["border"], height=1).pack(fill="x")
 
-    # ── Tab bar ──────────────────────────────────────────────
-    tab_bar = tk.Frame(panel, bg=C["ink"], height=36)
-    tab_bar.pack(fill="x"); tab_bar.pack_propagate(False)
-    TABS = [("💬","chat"),("⚡","quick"),("🔔","alerts"),
-            ("⚙️","settings"),("📊","status")]
-    tab_lbls = {}
-
+    # Single conversation surface; settings open on demand.
     def switch_tab(name):
         st["active_tab"] = name
-        for n, l in tab_lbls.items():
-            l.configure(bg=C["surface"] if n==name else C["ink"],
-                        fg=C["cyan"]    if n==name else C["t3"])
         for f in [chat_f, quick_f, alerts_f, settings_f, status_f]:
             f.pack_forget()
         {"chat":chat_f,"quick":quick_f,"alerts":alerts_f,
@@ -392,16 +416,6 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         if name=="alerts": refresh_alerts()
         if name=="status": refresh_status()
         if name=="settings": refresh_settings()
-
-    for i,(icon,name) in enumerate(TABS):
-        l = tk.Label(tab_bar, text=icon, font=F_TAB,
-                     bg=C["ink"], fg=C["t3"], cursor="hand2",
-                     width=PANEL_W//(len(TABS)*8))
-        l.place(x=i*(PANEL_W//len(TABS)), y=0,
-                width=PANEL_W//len(TABS), height=36)
-        l.bind("<Button-1>", lambda e,n=name: switch_tab(n))
-        tab_lbls[name] = l
-    tk.Frame(panel, bg=C["border"], height=1).pack(fill="x")
 
     def set_state(s):
         st["state"] = s
@@ -418,6 +432,14 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     # ════════════════════════════════════════════════════════
     chat_f = tk.Frame(panel, bg=C["deep"])
 
+    chat_intro = tk.Frame(chat_f,bg=C["ink"],padx=14,pady=10)
+    chat_intro.pack(side="top",fill="x")
+    tk.Label(chat_intro,text="Your AI workspace",font=F_TTL,bg=C["ink"],fg=C["t1"]).pack(anchor="w")
+    tk.Label(chat_intro,text="Talk naturally. I’ll ask before taking action.",
+             font=F_SML,bg=C["ink"],fg=C["t3"]).pack(anchor="w",pady=(3,0))
+    gear=tk.Label(chat_intro,text="⚙",font=F_TTL,bg=C["ink"],fg=C["t3"],cursor="hand2")
+    gear.place(relx=1,rely=0,anchor="ne")
+    gear.bind("<Button-1>",lambda e:switch_tab("settings"))
     # INPUT — pack bottom first
     in_sep = tk.Frame(chat_f, bg=C["border"], height=1)
     in_sep.pack(side="bottom", fill="x")
@@ -434,6 +456,7 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     msg_txt = tk.Text(msg_wrap, bg=C["deep"], fg=C["t1"], font=F_UI,
                       wrap="word", state="disabled", padx=12, pady=10,
                       borderwidth=0, highlightthickness=0,
+                      spacing1=3, spacing2=2, spacing3=5,
                       yscrollcommand=msg_sb.set,
                       selectbackground=C["rim"],
                       insertbackground=C["cyan"])
@@ -444,8 +467,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     msg_txt.tag_configure("bf",    foreground=C["green"], font=F_BOLD)
     msg_txt.tag_configure("sys",   foreground=C["amber"], font=F_BOLD)
     msg_txt.tag_configure("err",   foreground=C["rose"],  font=F_BOLD)
-    msg_txt.tag_configure("ytxt",  foreground=C["t1"])
-    msg_txt.tag_configure("btxt",  foreground=C["t1"])
+    msg_txt.tag_configure("ytxt",  foreground=C["t1"],lmargin1=18,lmargin2=18,rmargin=8,background=C["ink"])
+    msg_txt.tag_configure("btxt",  foreground=C["t1"],lmargin1=8,lmargin2=8,rmargin=14)
     msg_txt.tag_configure("stxt",  foreground=C["t2"], font=F_SML)
     msg_txt.tag_configure("etxt",  foreground=C["rose"])
     msg_txt.tag_configure("code",  foreground="#a9d3df", font=F_CODE,
@@ -478,6 +501,7 @@ def run_companion(agent=None, model="llama3", voice_output=False,
                      relief="flat", highlightthickness=1,
                      highlightcolor=C["cyan"],
                      highlightbackground=C["border"])
+    tk.Label(in_area,text="Message ByteFlow",font=F_SML,bg=C["ink"],fg=C["t3"]).pack(anchor="w",pady=(0,4))
     entry.pack(fill="x", ipady=7, pady=(0,6))
 
     btn_row = tk.Frame(in_area, bg=C["ink"])
@@ -497,6 +521,11 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         msg = ev.get().strip()
         if not msg: return
         ev.set("")
+        if conversation_route is not None:
+            append_msg("You", msg, "you")
+            set_state("think")
+            controller.send(msg)
+            return
         # Check voice model switch command first
         if handle_model_switch(msg):
             return
@@ -567,6 +596,9 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         controller.replies.put(str(result))
 
     def on_upload():
+        if conversation_route is not None:
+            append_msg("System",'Ask here: review folder "/path/to/project" and save "report.md". Files are never uploaded from this chat.',"sys")
+            return
         from tkinter import filedialog
         path = filedialog.askopenfilename(parent=panel)
         if not path: return
@@ -584,24 +616,37 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         controller.send(f"I uploaded `{fname}`. Preview:\n```\n{content[:300]}\n```")
 
     sb  = btn(btn_row, "  Send ➤  ", on_send, accent=True)
-    ub  = btn(btn_row, "📎 File",    on_upload)
-    clr = btn(btn_row, "🗑 Clear",
-              lambda: [msg_txt.configure(state="normal"),
+    ub  = btn(btn_row, "File",    on_upload)
+    clr = btn(btn_row, "Clear",
+              lambda: [controller.send("/reset") if conversation_route is not None else None,
+                       msg_txt.configure(state="normal"),
                        msg_txt.delete("1.0","end"),
                        msg_txt.configure(state="disabled")])
     mic_btn = btn(btn_row, "🎙 Voice",  lambda: toggle_mic())
+    cancel_btn=btn(btn_row,"Stop",lambda: controller.send("/cancel") if conversation_route is not None else append_msg("System","Stop is available in permissioned chat mode.","sys"))
+    handsfree_btn=btn(in_area,"Hands-free conversation",lambda: toggle_handsfree())
+    handsfree_btn.pack(anchor="w",pady=(5,0))
 
     sb.pack(side="right", padx=(4,0))
     ub.pack(side="right", padx=(4,0))
     clr.pack(side="right", padx=(4,0))
     mic_btn.pack(side="right", padx=(4,0))
+    if conversation_route is not None: cancel_btn.pack(side="left")
     entry.bind("<Return>", on_send)
 
-    # ════════════════════════════════════════════════════════
+    # In-chat approval controls for the exact displayed scope.
+    review_bar=tk.Frame(in_area,bg=C["ink"],pady=5)
+    tk.Label(review_bar,text="Review required",font=F_BOLD,bg=C["ink"],fg=C["amber"]).pack(side="left",padx=(0,8))
+    btn(review_bar,"Approve",lambda:controller.send("approve",review_token=controller.displayed_review_token),accent=True).pack(side="right")
+    btn(review_bar,"Reject",lambda:controller.send("reject")).pack(side="right",padx=5)
+    if conversation_route is not None:
+        btn(chat_intro,"Work details",lambda:controller.send("show my tasks")).pack(anchor="w",pady=(5,0))
+
     # QUICK ACTIONS FRAME
     # ════════════════════════════════════════════════════════
     quick_f = tk.Frame(panel, bg=C["deep"])
-    tk.Label(quick_f, text="Quick Actions", font=F_BOLD,
+    btn(quick_f,"Back to settings",lambda:switch_tab("settings")).pack(anchor="w",padx=14,pady=(6,0))
+    tk.Label(quick_f, text="Advanced Actions", font=F_BOLD,
              bg=C["deep"], fg=C["t1"]).pack(anchor="w", padx=14, pady=(12,6))
 
     QUICK = [
@@ -626,6 +671,10 @@ def run_companion(agent=None, model="llama3", voice_output=False,
 
     def run_quick(cmd):
         switch_tab("chat")
+        if conversation_route is not None:
+            append_msg("You",cmd,"you")
+            controller.send(cmd)
+            return
         if handle_model_switch(cmd):
             return
         if _try_direct_tool(cmd):
@@ -692,6 +741,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     at.tag_configure("time", foreground=C["t4"])
 
     def refresh_alerts():
+        if conversation_route is not None:
+            return
         try:
             from byteflow.watcher import get_watcher
             alerts = get_watcher().get_alerts(limit=20)
@@ -711,14 +762,29 @@ def run_companion(agent=None, model="llama3", voice_output=False,
             at.configure(state="disabled")
 
     rb.bind("<Button-1>", lambda e: refresh_alerts())
+    btn(ah,"Back",lambda:switch_tab("settings")).pack(side="right",padx=6)
 
     # ════════════════════════════════════════════════════════
     # SETTINGS FRAME
     # ════════════════════════════════════════════════════════
     settings_f = tk.Frame(panel, bg=C["deep"])
 
-    sf_scroll = tk.Frame(settings_f, bg=C["deep"])
-    sf_scroll.pack(fill="both", expand=True, padx=14, pady=10)
+    advanced_bar=tk.Frame(settings_f,bg=C["ink"],padx=10,pady=8)
+    advanced_bar.pack(fill="x")
+    btn(advanced_bar,"Back to chat",lambda:switch_tab("chat")).pack(side="left",padx=4)
+    btn(advanced_bar,"Advanced actions",lambda:switch_tab("quick")).pack(side="left")
+    btn(advanced_bar,"Alerts",lambda:switch_tab("alerts")).pack(side="left",padx=5)
+    btn(advanced_bar,"System status",lambda:switch_tab("status")).pack(side="left")
+    # Scroll model/voice settings rather than clipping controls on small screens.
+    settings_canvas=tk.Canvas(settings_f,bg=C["deep"],highlightthickness=0)
+    settings_scroll=tk.Scrollbar(settings_f,orient="vertical",command=settings_canvas.yview)
+    settings_scroll.pack(side="right",fill="y")
+    settings_canvas.pack(side="left",fill="both",expand=True)
+    settings_canvas.configure(yscrollcommand=settings_scroll.set)
+    sf_scroll=tk.Frame(settings_canvas,bg=C["deep"],padx=14,pady=10)
+    settings_window=settings_canvas.create_window((0,0),window=sf_scroll,anchor="nw")
+    sf_scroll.bind("<Configure>",lambda e:settings_canvas.configure(scrollregion=settings_canvas.bbox("all")))
+    settings_canvas.bind("<Configure>",lambda e:settings_canvas.itemconfigure(settings_window,width=e.width))
 
     def srow(parent, label, widget_fn):
         row = tk.Frame(parent, bg=C["ink"], pady=1)
@@ -760,8 +826,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     ]
 
     def do_switch_model(alias, name):
-        switch_model_to(alias)
-        append_msg("System", f"Switched to {name} (alias: {alias})", "sys")
+        if switch_model_to(alias):
+            append_msg("System", f"Switched to {name} (alias: {alias})", "sys")
         switch_tab("chat")
 
     for i,(label,alias,desc) in enumerate(known_aliases):
@@ -844,6 +910,7 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     # STATUS FRAME
     # ════════════════════════════════════════════════════════
     status_f = tk.Frame(panel, bg=C["deep"])
+    btn(status_f,"Back to settings",lambda:switch_tab("settings")).pack(anchor="w",padx=14,pady=5)
     st_txt = tk.Text(status_f, bg=C["deep"], fg=C["t1"], font=F_SML,
                      wrap="word", state="disabled", padx=14, pady=12,
                      borderwidth=0, highlightthickness=0)
@@ -880,6 +947,11 @@ def run_companion(agent=None, model="llama3", voice_output=False,
 
         sec("🤖  ByteFlow")
         kv("Model", st["model"])
+        if conversation_route is not None:
+            kv("Mode","Permissioned chat")
+            kv("History","Bounded; in memory only")
+            st_txt.configure(state="disabled")
+            return
         try:
             from byteflow.model_registry import get_model_info
             info = get_model_info(st["model"])
@@ -925,6 +997,10 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     # MODEL SWITCHING — core function
     # ════════════════════════════════════════════════════════
     def switch_model_to(alias_or_name: str) -> bool:
+        if conversation_route is not None:
+            controller.send("switch model "+alias_or_name)
+            switch_tab("chat")
+            return False
         from byteflow.model_registry import resolve_model, get_model_info
         full = resolve_model(alias_or_name)
         try:
@@ -979,6 +1055,9 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     _mic_rec    = [None]
 
     def toggle_mic():
+        if _conv_listener[0] is not None:
+            toggle_handsfree()
+            return
         from byteflow.voice import (Listener, VoiceError,
                                      vosk_model_present, DEFAULT_VOSK_MODEL_DIR)
 
@@ -1030,6 +1109,10 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         mic_btn.configure(bg=C["rim"], fg=C["t2"], text="🎙 Voice")
         set_state("idle")
         append_msg("🎙 You", text, "you")
+        if conversation_route is not None:
+            set_state("think")
+            controller.send(text,spoken=True)
+            return
         if handle_model_switch(text):
             return
         if _try_direct_tool(text):
@@ -1069,7 +1152,9 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         rx, ry = root.winfo_x(), root.winfo_y()
         sw = root.winfo_screenwidth()
         px = rx + ORB_S+26 if rx+ORB_S+PANEL_W+30 < sw else rx-PANEL_W-6
-        py = max(0, ry-(PANEL_H-ORB_S)//2)
+        sh=root.winfo_screenheight()
+        px=max(0,min(px,max(0,sw-PANEL_W)))
+        py=max(0,min(ry-(PANEL_H-ORB_S)//2,max(0,sh-PANEL_H)))
         panel.geometry(f"{PANEL_W}x{PANEL_H}+{px}+{py}")
 
     def toggle_panel(e=None):
@@ -1112,11 +1197,29 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         reply = controller.poll_reply()
         if reply:
             append_msg("ByteFlow", reply, "bf")
-            controller.speak(controller.speech_friendly(reply))
+            from .conversation import ReviewCard
+            if isinstance(reply,ReviewCard):
+                controller.displayed_review_token=reply.token
+            if voice_enabled_var.get():
+                controller.speak(controller.speech_friendly(reply))
             if st["panel_open"]: set_state("idle")
             else:
                 st["unread"] += 1
                 set_state("alert")
+        if conversation_route is not None:
+            current=conversation_route.conversation.model
+            model_name=getattr(current,"model","unknown")
+            model_provider=getattr(current,"provider","ollama")
+            if model_name!=st["model"] or model_provider!=st.get("model_provider"):
+                st["model"]=model_name
+                st["model_provider"]=model_provider
+                model_badge.configure(text=f"⚡ {model_name}")
+                cur_model_lbl.configure(text=f"Current: {model_provider} / {model_name}")
+            if conversation_route.review_pending and conversation_route.review_token is not None and conversation_route.review_token is controller.displayed_review_token:
+                if not review_bar.winfo_manager():
+                    review_bar.pack(fill="x",before=btn_row)
+            elif review_bar.winfo_manager():
+                review_bar.pack_forget()
         root.after(200, poll)
 
     poll()
@@ -1125,6 +1228,29 @@ def run_companion(agent=None, model="llama3", voice_output=False,
     # CONVERSATION MODE (hands-free continuous listening)
     # ════════════════════════════════════════════════════════
     _conv_listener = [None]
+    _conv_starting = [False]
+
+    def toggle_handsfree():
+        if _conv_listener[0] is not None:
+            _conv_listener[0].stop()
+            _conv_listener[0]=None
+            handsfree_btn.configure(text="Hands-free conversation")
+            mic_btn.configure(bg=C["rim"],fg=C["t2"],text="🎙 Voice")
+            append_msg("System","Hands-free microphone stopped.","sys")
+            return
+        if _conv_starting[0]:
+            return
+        if _mic_active[0]:
+            append_msg("System","Finish the push-to-talk recording first.","sys")
+            return
+        if controller.speaker is None:
+            try:
+                from .voice import Speaker
+                controller.speaker=Speaker()
+                voice_enabled_var.set(True)
+            except Exception:
+                append_msg("System","Speech output is optional; install pyttsx3 for spoken replies.","sys")
+        _start_conversation_mode()
 
     def _start_conversation_mode():
         from byteflow.voice import (ConversationListener, VoiceError,
@@ -1159,7 +1285,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
             return
 
         def on_utterance(text):
-            root.after(0, lambda: _on_voice_result(text))
+            if not controller._speaking.is_set():
+                root.after(0, lambda: _on_voice_result(text))
 
         def on_partial(text):
             short = text[:35] + "…" if len(text) > 35 else text
@@ -1179,6 +1306,7 @@ def run_companion(agent=None, model="llama3", voice_output=False,
                 conv.start()
                 _conv_listener[0] = conv
                 root.after(0, lambda: [
+                    handsfree_btn.configure(text="Stop hands-free conversation"),
                     mic_btn.configure(bg=C["violet"], fg=C["void"], text="🟣 Conv"),
                     append_msg("System",
                         "Conversation mode active — just speak!\n"
@@ -1190,9 +1318,12 @@ def run_companion(agent=None, model="llama3", voice_output=False,
             except Exception as e:
                 root.after(0, lambda: append_msg("System",
                     f"Conversation mode failed: {e}\n"
-                    "Try: byteflow companion --voice (push-to-talk instead)", "err"))
+                    "Try push-to-talk instead.", "err"))
+            finally:
+                _conv_starting[0]=False
 
-        # Launch in background so GUI doesn't freeze while model loads
+        # Launch in background so GUI doesn't freeze while model loads.
+        _conv_starting[0]=True
         append_msg("System", "Loading Vosk model… (first time may take a few seconds)", "sys")
         threading.Thread(target=_launch, daemon=True).start()
 
@@ -1212,7 +1343,10 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         if voice_input else
         "Voice: click 🎙 Voice to speak (needs vosk-model in ~/.byteflow/).\n"
     )
-    append_msg("ByteFlow",
+    if conversation_route is not None:
+        append_msg("ByteFlow",f"Hello! Running on {st['model']}. Ask naturally, for example: check https://example.com for Example Domain, or review a specific folder and write a new report. I'll show the scope and ask for approval before acting. Say show my tasks, stop, or reset chat when needed. {voice_hint}","bf")
+    else:
+        append_msg("ByteFlow",
         f"Hello! Running on {st['model']}.\n"
         f"I have access to all automation tools, memory, KB, and more.\n"
         f"Say or type a model alias to switch: q1=qwen-coder, l3=llama3, mb=my-buddy\n"
@@ -1220,6 +1354,8 @@ def run_companion(agent=None, model="llama3", voice_output=False,
         "bf")
 
     root.mainloop()
+    if conversation_route is not None:
+        conversation_route.handle("stop")
 
     # Clean up conversation listener on exit
     if _conv_listener[0] is not None:

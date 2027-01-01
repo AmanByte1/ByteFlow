@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Tasks · ByteFlow</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1018;--panel:#121b28;--line:#263448;--accent:#7cd8c4;--muted:#a8b4c4;--text:#edf4fa}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,sans-serif}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}header{border-bottom:1px solid var(--line);padding:20px clamp(16px,5vw,60px);display:flex;align-items:center;justify-content:space-between;gap:18px}header a{font-weight:700}main{max-width:1160px;margin:auto;padding:30px 20px 60px}h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.05em;margin:0}h2{font-size:18px;margin:0}p{margin:6px 0;color:var(--muted)}.eyebrow{font-size:11px;letter-spacing:.16em;text-transform:uppercase;font-weight:700;color:var(--accent)}.summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:22px 0}.card,.row{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}.metric{font-size:30px;font-weight:700;letter-spacing:-.045em}.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:20px}.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}input,select,button{font:inherit;border:1px solid var(--line);border-radius:9px;background:#101923;color:var(--text);padding:10px;min-width:0}input{flex:1}button{cursor:pointer}button:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.row{margin-bottom:10px;overflow-wrap:anywhere}.rowhead{display:flex;align-items:center;justify-content:space-between;gap:12px}.goal{font-weight:650;white-space:pre-wrap}.pill{font-size:12px;color:var(--accent);border:1px solid var(--line);border-radius:999px;padding:3px 9px;white-space:nowrap}.meta{font-size:12px;color:var(--muted);margin:8px 0}progress{width:100%;height:7px;accent-color:var(--accent)}aside .card{margin-bottom:12px}.provider-list{font-size:13px;color:var(--muted);line-height:1.8}.notice{padding:14px;border:1px solid var(--line);border-radius:10px;color:var(--muted)}.error{color:#ffb5b5}.model{font-size:19px;font-weight:650;overflow-wrap:anywhere}.tiny{font-size:12px}#refresh{color:var(--accent)}@media(max-width:720px){.grid{grid-template-columns:1fr}.summary{grid-template-columns:1fr 1fr}header{padding:14px}.card{padding:14px}main{padding:20px 14px}aside{grid-row:1}}
+</style></head>
+<body>
+<header><a href="/">← ByteFlow</a><span class="pill">Local only · Read-only</span></header>
+<main>
+<div class="eyebrow">Automation workspace</div><h1>Task activity</h1>
+<p>Inspect saved automation tasks and their actual execution progress. No task can be started, changed, or approved here.</p>
+<div class="summary" aria-label="Task totals">
+<div class="card"><p>Total saved</p><div class="metric" id="total">—</div></div>
+<div class="card"><p>Running</p><div class="metric" id="running">—</div></div>
+<div class="card"><p>Awaiting attention</p><div class="metric" id="attention">—</div></div>
+<div class="card"><p>Verified</p><div class="metric" id="completed">—</div></div>
+</div>
+<div class="grid"><section aria-label="Saved tasks"><h2>Recent automation tasks</h2><p class="tiny">Latest 100 tasks · Step usage is not completion percentage.</p>
+<div class="toolbar"><input id="search" type="search" aria-label="Search saved tasks" placeholder="Search goals or IDs"><select id="filter" aria-label="Filter by status"><option value="">All statuses</option></select><button id="refresh" type="button">Refresh</button></div>
+<div id="status" class="notice" role="status" aria-live="polite">Loading saved tasks…</div><div id="rows"></div>
+</section><aside aria-label="Configuration">
+<div class="card"><div class="eyebrow">Core configuration</div><p>Configured default model</p><div id="model" class="model">—</div><p id="provider">—</p><p class="tiny">Not a live model availability test or a per-task model record.</p></div>
+<div class="card"><div class="eyebrow">Automation model options</div><p id="providers" class="provider-list">—</p><p class="tiny">Supported providers, not connected accounts. Configure models through the normal ByteFlow setup. Keys are never shown here.</p></div>
+<div class="card"><div class="eyebrow">Permission boundaries</div><p>Local computer only; disabled when LAN sharing is active.</p><p>Browser read-only mode restricts agent actions. Other tasks still use the existing agent's action review rules.</p><p>Workspace tasks operate within their selected local scope and draft review flow.</p></div>
+</aside></div>
+</main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+let tasks=[];
+const add=(parent,tag,value,cls)=>{const x=document.createElement(tag);if(cls)x.className=cls;x.textContent=value;parent.append(x);return x};
+function render(){
+ const query=el("search").value.trim().toLowerCase(), filter=el("filter").value;
+ const selected=tasks.filter(t=>(!filter||t.status===filter)&&(!query||[t.goal,t.id].some(v=>String(v).toLowerCase().includes(query))));
+ const rows=el("rows");rows.replaceChildren();
+ for(const t of selected){
+  const row=document.createElement("article");row.className="row";
+  const head=document.createElement("div");head.className="rowhead";row.append(head);
+  add(head,"span",String(t.kind==="workspace"?"Workspace":"Browser"),"tiny");
+  add(head,"span",String(t.status),"pill");
+  add(row,"div",String(t.goal),"goal");
+  const permission=t.kind==="workspace"?"Local workspace · draft review":t.readonly?"Read only":"Action review";
+  add(row,"div",permission+" · "+t.id,"meta");
+  const progress=document.createElement("progress");progress.max=Math.max(1,Number(t.budget)||1);progress.value=Math.min(progress.max,Math.max(0,Number(t.steps)||0));progress.setAttribute("aria-label","Steps used");row.append(progress);
+  add(row,"div",t.steps+" / "+t.budget+" steps used · Updated "+t.updated+" UTC","meta");
+  rows.append(row);
+ }
+ if(tasks.length&&!selected.length)add(rows,"p","No saved tasks match this filter.","notice");
+}
+function clear(){tasks=[];el("rows").replaceChildren();for(const id of ["total","running","attention","completed","model","provider","providers"])el(id).textContent="—";}
+async function load(){
+ el("refresh").disabled=true;el("status").className="notice";el("status").textContent="Loading saved tasks…";
+ try{
+  const response=await fetch("/api/dashboard/tasks",{cache:"no-store",credentials:"same-origin",redirect:"error"});
+  if(!response.ok)throw Error();
+  const data=await response.json();if(!data.ok||!Array.isArray(data.tasks))throw Error();
+  tasks=data.tasks;const counts=data.counts||{};
+  el("total").textContent=data.total;el("running").textContent=counts.running||0;
+  el("attention").textContent=(counts.queued||0)+(counts.paused||0)+(counts.blocked||0)+(counts.needs_review||0);
+  el("completed").textContent=counts.verified||0;
+  el("model").textContent=data.model||"Not configured";el("provider").textContent=data.provider||"Not configured";
+  el("providers").textContent=(data.supported_providers||[]).join(" · ");
+  const filter=el("filter"),previous=filter.value;filter.replaceChildren(new Option("All statuses",""));
+  for(const value of [...new Set(tasks.map(t=>t.status))].sort())filter.add(new Option(value,value));
+  if([...filter.options].some(o=>o.value===previous))filter.value=previous;
+  el("status").textContent=data.database==="not_initialized"?"No task history exists yet.":tasks.length?"Current snapshot · "+tasks.length+" recent task(s)":"The task store is empty.";
+  render();
+ }catch{clear();el("status").className="notice error";el("status").textContent="Task history is unavailable. Check the local ByteFlow core and refresh."}
+ finally{el("refresh").disabled=false;}
+}
+el("search").addEventListener("input",render);el("filter").addEventListener("change",render);el("refresh").addEventListener("click",load);load();
+</script></body></html>

@@ -334,9 +334,9 @@
             <h1>⚡ ByteFlow Companion</h1>
             <div class="status-bar">
                 <div class="status-badge accelerated" id="statusBadge">
-                    Accelerated Mode
+                    Local Ollama
                 </div>
-                <div id="speedometer" style="font-weight: 600;">5.2x Faster</div>
+                <div id="speedometer" style="font-weight: 600;">Speed not measured</div>
             </div>
         </div>
 
@@ -376,6 +376,7 @@
                     </button>
                 </div>
 
+                <textarea id="websiteText" placeholder="Paste website text for evidence-based extraction" maxlength="12000" rows="3"></textarea>
                 <!-- Company Input -->
                 <div class="input-row">
                     <input type="text" id="companyInput" placeholder="Company name..." maxlength="200">
@@ -401,8 +402,9 @@
     </div>
 
     <script>
-        const API_BASE = 'http://localhost:5000';
+        const API_BASE = '';
         let isProcessing = false;
+        let lastData = null;
 
         // ⚡ Fast message display
         function addMessage(text, isUser = false, responseTime = null, isAccelerated = false) {
@@ -443,13 +445,14 @@
                 const response = await fetch(`${API_BASE}/api/extract`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url, company })
+                    body: JSON.stringify({ url, company, website_content: document.getElementById("websiteText").value })
                 });
 
                 const data = await response.json();
                 const responseTime = Math.round(performance.now() - startTime);
 
                 if (response.ok) {
+                    lastData = data.data;
                     addMessage(`✅ Extracted: ${url}\n${JSON.stringify(data.data, null, 2)}`, false, responseTime, data.accelerated);
                     updateStatus('Ready', false);
                     document.getElementById('responseTime').textContent = responseTime + 'ms';
@@ -485,7 +488,7 @@
                 const response = await fetch(`${API_BASE}/api/validate`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ data: { company, url } })
+                    body: JSON.stringify({ data: lastData || { company, url } })
                 });
 
                 const data = await response.json();
@@ -524,14 +527,14 @@
                 const response = await fetch(`${API_BASE}/api/refine`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ data: { company }, iterations: 2 })
+                    body: JSON.stringify({ data: lastData || { company }, iterations: 2 })
                 });
 
                 const data = await response.json();
                 const responseTime = Math.round(performance.now() - startTime);
 
                 if (response.ok) {
-                    addMessage(`✨ Refined (${data.iterations} passes)\n📈 Quality +${(data.quality_improvement * 100).toFixed(0)}%`, false, responseTime, data.accelerated);
+                    addMessage(`✨ Refined (${data.iterations} passes)\n${JSON.stringify(data.refined, null, 2)}`, false, responseTime, data.accelerated);
                     updateStatus('Ready', false);
                     document.getElementById('responseTime').textContent = responseTime + 'ms';
                 } else {

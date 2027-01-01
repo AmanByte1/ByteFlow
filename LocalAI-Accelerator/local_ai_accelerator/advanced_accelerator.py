@@ -145,34 +145,10 @@ SYSTEM INFO:
         Returns:
             Generated response
         """
-        import time
-        start_time = time.time()
-        
-        # Use continuous batching if enabled
-        if use_continuous_batching and self.batch_scheduler:
-            self.batch_scheduler.schedule_request(
-                request_id=f"req_{int(start_time*1000)}",
-                tokens=prompt.split(),
-                priority=0
-            )
-        
-        # Use paged attention if enabled
-        if use_paged_attention and self.paged_attention:
-            # Schedule with paged attention
-            pass
-        
-        # Run base inference
-        response = self.inference(
-            prompt=prompt,
-            model_name=model_name,
-            max_tokens=max_tokens,
-            temperature=temperature
-        )
-        
-        latency_ms = (time.time() - start_time) * 1000
-        
-        return f"{response}\n\n[Advanced Inference - {latency_ms:.1f}ms]"
-    
+        # Research schedulers are not wired into Ollama's execution engine.
+        # Return actual model text unchanged, without simulated optimization claims.
+        return self.inference(prompt, model_name, max_tokens, temperature)
+
     def batch_inference_advanced(self,
                                  prompts: List[str],
                                  model_name: str,

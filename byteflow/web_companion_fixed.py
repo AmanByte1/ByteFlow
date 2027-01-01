@@ -23,6 +23,7 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 import json
+import time
 import asyncio
 from pathlib import Path
 from datetime import datetime
@@ -193,6 +194,7 @@ def search():
 def handle_lead_search(query: str):
     """Handle lead generation search with timeout and error handling"""
     log_activity('info', f'🔍 Searching leads for: {query}')
+    started = time.monotonic()
     
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -212,8 +214,11 @@ def handle_lead_search(query: str):
                 'success': True,
                 'mode': 'lead',
                 'found': len(result.get('leads', [])),
-                'quality': 0.85,
-                'time': 2.3,
+                'quality': None,
+                'time': round(time.monotonic() - started, 3),
+                'candidate_count': result.get('candidate_count', 0),
+                'candidates': result.get('candidates', []),
+                'note': result.get('note'),
                 'leads': result.get('leads', [])[:5],
                 'data': result
             })

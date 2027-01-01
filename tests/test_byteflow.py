@@ -13,6 +13,7 @@ or, without pytest installed:
 
 import os
 import sys
+from unittest.mock import Mock, patch
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -637,16 +638,18 @@ def test_organize_files_invalid_action_rejected():
 
 
 def test_launch_handles_missing_target_gracefully():
-    # Should never raise - always returns a string, even for a bogus target.
-    result = desktop_tools.launch("definitely_not_a_real_app_xyz_123")
-    assert isinstance(result, str)
+    with patch.object(desktop_tools.platform, "system", return_value="Windows"), \
+         patch.object(desktop_tools.os, "startfile", create=True, side_effect=FileNotFoundError) as start, \
+         patch.object(desktop_tools.subprocess, "run") as run:
+        target = "definitely_not_a_real_app_xyz_123"
+        assert desktop_tools.launch(target).startswith("Error:")
+        start.assert_called_once_with(target)
+        run.assert_not_called()
 
 
 def test_clipboard_functions_return_strings_without_pyperclip():
-    # pyperclip isn't guaranteed to be installed; functions must degrade
-    # gracefully to an error string, never raise.
-    result = desktop_tools.read_clipboard()
-    assert isinstance(result, str)
+    with patch.dict(sys.modules, {"pyperclip": None}):
+        assert "pyperclip" in desktop_tools.read_clipboard()
 
 
 def test_draft_social_post_never_calls_a_publish_action():
@@ -818,20 +821,18 @@ def test_launch_resolves_shortcut_before_calling_os():
 
 
 def test_launch_raw_target_unaffected_by_shortcut_table():
-    def fake_subprocess_run(args, **kwargs):
-        class FakeResult:
-            returncode = 0
-            stderr = ""
-        return FakeResult()
-
-    import subprocess as subprocess_module
-    original_run = subprocess_module.run
-    subprocess_module.run = fake_subprocess_run
-    try:
-        result = desktop_tools.launch("https://my-own-site.example.com")
-        assert "my-own-site.example.com" in result
-    finally:
-        subprocess_module.run = original_run
+    target = "https://my-own-site.example.com"
+    for system, command in [("Windows", None), ("Darwin", "open"), ("Linux", "xdg-open")]:
+        with patch.object(desktop_tools.platform, "system", return_value=system), \
+             patch.object(desktop_tools.os, "startfile", create=True) as start, \
+             patch.object(desktop_tools.subprocess, "run") as run:
+            assert desktop_tools.launch(target) == "Launched: " + target
+            if command:
+                start.assert_not_called()
+                run.assert_called_once_with([command, target], check=True, capture_output=True, text=True)
+            else:
+                start.assert_called_once_with(target)
+                run.assert_not_called()
 
 
 def test_companion_send_is_non_blocking():
@@ -1107,17 +1108,25 @@ def test_companion_controller_importable_without_tkinter():
 
 
 def test_companion_speak_replies_degrades_gracefully_without_pyttsx3():
-    # Voice output is optional. If it is unavailable, requesting it must
-    # degrade to text-only mode without raising.
-    from byteflow.voice import tts_available
-
-    agent = Agent(provider=None)
-    controller = CompanionController(agent, speak_replies=True)
-    if not tts_available():
+    with patch("byteflow.voice.tts_available", return_value=False), patch("byteflow.voice.Speaker") as factory:
+        controller = CompanionController(Agent(provider=None), speak_replies=True)
         assert controller.speaker is None
-    else:
-        assert controller.speaker is not None
-    controller.speak("this should be a safe no-op")  # must not raise
+        controller.speak("silent fixture")
+        factory.assert_not_called()
+
+
+def test_companion_speak_replies_uses_fake_speaker_when_available():
+    from threading import Event
+    called = Event()
+    speaker = Mock()
+    speaker.speak.side_effect = lambda text: called.set()
+    with patch("byteflow.voice.tts_available", return_value=True), patch("byteflow.voice.Speaker", return_value=speaker) as factory:
+        controller = CompanionController(Agent(provider=None), speak_replies=True)
+        factory.assert_called_once_with()
+        assert controller.speaker is speaker
+        controller.speak("silent fixture")
+        assert called.wait(2)
+        speaker.speak.assert_called_once_with("silent fixture")
 
 
 def test_companion_default_has_no_speaker():
@@ -1145,36 +1154,36 @@ def test_companion_speak_with_fake_speaker_does_not_block():
 
 def test_voice_tts_available_false_without_pyttsx3():
     from byteflow.voice import tts_available
-    assert isinstance(tts_available(), bool)
+    with patch.dict(sys.modules, {"pyttsx3": None}):
+        assert not tts_available()
 
 
 def test_voice_stt_available_false_without_vosk():
     from byteflow.voice import stt_available
-    assert isinstance(stt_available(), bool)
+    with patch.dict(sys.modules, {"vosk": None}):
+        assert not stt_available()
 
 
 def test_voice_speaker_raises_clear_error_without_pyttsx3():
     from byteflow.voice import Speaker, VoiceError
-    from byteflow.voice import tts_available
-
-    if tts_available():
-        assert Speaker() is not None
-        return
-
-    try:
-        Speaker()
-        assert False, "expected VoiceError"
-    except VoiceError as e:
-        assert "pyttsx3" in str(e)
+    with patch.dict(sys.modules, {"pyttsx3": None}):
+        try:
+            Speaker()
+        except VoiceError as error:
+            assert "pyttsx3" in str(error).lower()
+        else:
+            raise AssertionError("Missing dependency must fail closed")
 
 
 def test_voice_listener_raises_clear_error_without_vosk():
     from byteflow.voice import Listener, VoiceError
-    try:
-        Listener()
-        assert False, "expected VoiceError"
-    except VoiceError as e:
-        assert "vosk" in str(e).lower()
+    with patch.dict(sys.modules, {"vosk": None}):
+        try:
+            Listener()
+        except VoiceError as error:
+            assert "vosk" in str(error).lower()
+        else:
+            raise AssertionError("Missing dependency must fail closed")
 
 
 def test_voice_model_present_distinguishes_empty_missing_and_populated():
@@ -1195,36 +1204,24 @@ def test_voice_model_present_distinguishes_empty_missing_and_populated():
 
 def test_conversation_listener_raises_clear_error_without_vosk():
     from byteflow.voice import ConversationListener, VoiceError
-    try:
-        ConversationListener(on_utterance=lambda t: None)
-        assert False, "expected VoiceError"
-    except VoiceError as e:
-        assert "vosk" in str(e).lower()
+    with patch.dict(sys.modules, {"vosk": None}):
+        try:
+            ConversationListener(on_utterance=lambda _: None)
+        except VoiceError as error:
+            assert "vosk" in str(error).lower()
+        else:
+            raise AssertionError("Missing dependency must fail closed")
 
 
 def test_conversation_listener_behavior_with_fake_vosk():
-    # This test exercises the real partial->final state machine, but
-    # needs actual vosk/sounddevice modules (even fake ones) importable,
-    # which this sandbox doesn't have installed. Skip cleanly rather than
-    # fail when they're unavailable - on a machine with the real voice
-    # extras installed, swap in real audio and this same shape of test
-    # would apply against the real library's partial/final result format.
-    from byteflow.voice import stt_available
-    if not stt_available():
-        print("SKIP (stt_available() is False in this environment - "
-              "vosk/sounddevice not installed, expected in this sandbox)")
-        return
-
-    # If vosk/sounddevice ARE available, do a basic smoke check that
-    # construction succeeds when a model is present (without actually
-    # opening a real audio device, since that may not exist either).
-    from byteflow.voice import ConversationListener, vosk_model_present, DEFAULT_VOSK_MODEL_DIR
-    if not vosk_model_present():
-        print(f"SKIP (no Vosk model at {DEFAULT_VOSK_MODEL_DIR})")
-        return
-
-    conv = ConversationListener(on_utterance=lambda t: None)
-    assert conv.running is False
+    from byteflow.voice import ConversationListener
+    vosk, audio = Mock(), Mock()
+    with patch.dict(sys.modules, {"vosk": vosk, "sounddevice": audio}), \
+         patch("byteflow.voice.vosk_model_present", return_value=True):
+        listener = ConversationListener(on_utterance=lambda _: None)
+        assert listener.running is False
+        vosk.Model.assert_called_once()
+        assert not audio.mock_calls
 
 
 def test_cli_companion_command_wires_conversation_mode_flag():
@@ -1241,6 +1238,7 @@ def test_cli_companion_command_wires_conversation_mode_flag():
     from byteflow import cli as cli_module
     import byteflow.companion as companion_module
     import byteflow.providers.ollama_provider as ollama_provider_module
+    from byteflow.providers.automation_model import AutomationModel
 
     captured = {}
 
@@ -1253,10 +1251,12 @@ def test_cli_companion_command_wires_conversation_mode_flag():
 
     original_run_companion = companion_module.run_companion
     original_provider = ollama_provider_module.OllamaProvider
+    original_prepare = AutomationModel.prepare
     tkinter_was_present = "tkinter" in sys.modules
 
     companion_module.run_companion = fake_run_companion
     cli_module.OllamaProvider = FakeOllamaProvider
+    AutomationModel.prepare = lambda self:self
     sys.modules["tkinter"] = types.ModuleType("tkinter")
 
     try:
@@ -1269,6 +1269,7 @@ def test_cli_companion_command_wires_conversation_mode_flag():
         assert captured.get("conversation_mode") is True
         assert captured.get("voice_input") is False
         assert captured.get("voice_output") is False
+        assert captured.get("conversation_route") is not None
 
         # --voice and --conversation-mode should compose correctly together
         captured.clear()
@@ -1280,7 +1281,12 @@ def test_cli_companion_command_wires_conversation_mode_flag():
         assert captured.get("voice_input") is True
         assert captured.get("voice_output") is True
         assert captured.get("conversation_mode") is True
+        captured.clear()
+        result3=runner.invoke(cli_module.cli,["companion","--legacy-tools","--conversation-mode","--memory-path","none"])
+        assert result3.exit_code==0,result3.output
+        assert captured.get("conversation_route") is None
     finally:
+        AutomationModel.prepare=original_prepare
         companion_module.run_companion = original_run_companion
         cli_module.OllamaProvider = original_provider
         if not tkinter_was_present:
@@ -1689,8 +1695,8 @@ class _FakeHTTPResponse:
     just enough for web_search.search() to call .read() on it."""
     def __init__(self, data):
         self.data = data
-    def read(self):
-        return self.data
+    def read(self, size=-1):
+        return self.data if size < 0 else self.data[:size]
     def __enter__(self):
         return self
     def __exit__(self, *args):
@@ -1746,7 +1752,7 @@ def test_web_search_empty_query_returns_empty_list():
 
 
 def test_web_search_no_results_returns_empty_list():
-    original = _mock_urlopen(b"<html><body>nothing here</body></html>")
+    original = _mock_urlopen(b"<html><body><div class=\"result--no-result\">No results found</div></body></html>")
     try:
         results = web_search_module.search("asdkjaslkdjaslkdj")
         assert results == []

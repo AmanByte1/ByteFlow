@@ -137,10 +137,11 @@ async def _core_get(path: str, **kwargs):
         r = await client.get(f"{CORE_URL}{path}", **kwargs)
         return r.json()
 
-async def _core_post(path: str, body: dict):
+async def _core_post(path: str, body: dict, *, with_status=False):
     async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
         r = await client.post(f"{CORE_URL}{path}", json=body)
-        return r.json()
+        data = r.json()
+        return (data, r.status_code) if with_status else data
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -150,6 +151,7 @@ async def index():
     return HTMLResponse(html.read_text(encoding="utf-8") if html.exists() else "<h1>ByteFlow</h1>")
 
 
+@app.get("/status")
 @app.get("/api/status")
 async def status():
     try:
@@ -166,40 +168,44 @@ async def status():
         }
 
 
+@app.post("/chat")
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
     await broadcast("thinking", {"message": req.message})
     try:
-        data = await _core_post("/chat", {"message": req.message, "mode": req.mode})
+        data, status_code = await _core_post("/chat", {"message": req.message, "mode": req.mode}, with_status=True)
         await broadcast("response", data)
-        return data
+        return JSONResponse(data, status_code=status_code)
     except Exception as e:
         await broadcast("error", {"message": str(e)})
         return JSONResponse({"error": str(e), "hint": "Is ByteFlow core running?"}, 503)
 
 
+@app.post("/automate")
 @app.post("/api/automate")
 async def automate(req: AutomateRequest):
     await broadcast("automating", {"task": req.task})
     try:
-        data = await _core_post("/automate", {"task": req.task, "args": req.args, "kwargs": req.kwargs})
+        data, status_code = await _core_post("/automate", {"task": req.task, "args": req.args, "kwargs": req.kwargs}, with_status=True)
         await broadcast("automate_result", data)
-        return data
+        return JSONResponse(data, status_code=status_code)
     except Exception as e:
         return JSONResponse({"error": str(e)}, 503)
 
 
+@app.post("/automate/nl")
 @app.post("/api/automate/nl")
 async def automate_nl(req: NLAutomateRequest):
     await broadcast("automating", {"goal": req.goal})
     try:
-        data = await _core_post("/automate/nl", {"goal": req.goal})
+        data, status_code = await _core_post("/automate/nl", {"goal": req.goal}, with_status=True)
         await broadcast("automate_result", data)
-        return data
+        return JSONResponse(data, status_code=status_code)
     except Exception as e:
         return JSONResponse({"error": str(e)}, 503)
 
 
+@app.get("/tasks")
 @app.get("/api/tasks")
 async def tasks(category: Optional[str] = None):
     try:
@@ -223,6 +229,27 @@ async def profile():
         return await _core_get("/profile")
     except Exception:
         return {"facts": []}
+
+
+# The dashboard contains private goals; disable it entirely while LAN sharing is active.
+@app.get("/dashboard", response_class=HTMLResponse)
+async def task_dashboard_page(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return HTMLResponse("The task dashboard is local-only.", status_code=403)
+    return HTMLResponse((STATIC / "dashboard.html").read_text(encoding="utf-8"))
+
+
+@app.get("/api/dashboard/tasks")
+async def task_dashboard_proxy(request: Request):
+    if request.client is None or request.client.host not in _loopback_host or _access_token:
+        return JSONResponse({"ok": False, "error": "The task dashboard is local-only."}, 403)
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+            result = await client.get(f"{CORE_URL}/dashboard/tasks")
+            result.raise_for_status()
+            return result.json()
+    except (httpx.HTTPError, ValueError):
+        return JSONResponse({"ok": False, "error": "Task history is unavailable."}, 503)
 
 
 # Browser Lab: local-only even if other ByteFlow features are available over LAN.
@@ -297,7 +324,7 @@ def print_qr(url: str):
         print("  (pip install qrcode to get a QR code here)")
 
 
-def start_server(host="0.0.0.0", port=7860, core_url="http://localhost:7861",
+def start_server(host="127.0.0.1", port=7860, core_url="http://localhost:7861",
                  open_browser=False, with_core=False, model=None, provider="ollama", enable_browser=False):
     global CORE_URL, _access_token
     from urllib.parse import urlsplit
